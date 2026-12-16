@@ -1,0 +1,19 @@
+{
+  "projectTitle": "hzArchiso",
+  "description": "Custom Arch Linux live ISO profile, package lists, and reproducible build scripts using archiso.",
+  "folders": [
+    "docs",
+    "profile",
+    "scripts"
+  ],
+  "excludeFolders": [
+    ".git",
+    "out",
+    "work"
+  ],
+  "excludeFiles": [],
+  "rules": [
+    "Keep archiso profiledef.sh and packages.x86_64 synchronized with current Arch Linux repository names.",
+    "Build ISOs in a clean archiso workspace rather than mutating host system files."
+  ]
+}
