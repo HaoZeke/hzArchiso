@@ -153,8 +153,17 @@ config_path="$output_dir/user_configuration.json"
 creds_path="$output_dir/user_credentials.json"
 
 render_config() {
+    local script_dir ruleset nft_enable
+    script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+    ruleset="${script_dir}/../share/hzarchiso/nftables.conf"
+    [ -f "$ruleset" ] || die "missing host firewall ruleset: $ruleset"
+    nft_enable="tmp=\$(mktemp) && cat >\"\$tmp\" <<'END_RULESET'
+$(cat "$ruleset")
+END_RULESET
+nft --check --file \"\$tmp\" && install -m 0644 \"\$tmp\" /etc/nftables.conf && rm -f \"\$tmp\" && systemctl enable nftables.service"
     jq -n \
         --arg disk "$target_disk" \
+        --arg nft_enable "$nft_enable" \
         --arg hostname "$hostname" \
         --arg username "$username" \
         --arg timezone "$timezone" \
@@ -418,6 +427,12 @@ render_config() {
               "wireguard-tools",
               "xdg-user-dirs"
             ]
+          else
+            .
+          end
+        | if $profile == "rgx1gen11" then
+            .packages += ["nftables", "geoclue", "firejail", "bpf", "unbound", "wireguard-tools"]
+            | .custom_commands += [$nft_enable]
           else
             .
           end

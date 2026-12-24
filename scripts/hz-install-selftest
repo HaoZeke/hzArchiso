@@ -50,6 +50,18 @@ assert_jq "$config" '.disk_encryption.encryption_type == "luks"' "LUKS encryptio
 assert_jq "$config" '.disk_encryption.partitions[0] == "hz-root"' "root encryption target was not rendered"
 assert_jq "$config" '.kernels | index("linux")' "linux kernel missing"
 assert_jq "$config" '.kernels | index("linux-lts")' "linux-lts kernel missing"
+if jq -e '.kernels | index("linux-rg")' "$config" >/dev/null; then
+    fail "default profile must not install linux-rg"
+fi
+if jq -e '.packages | index("linux-rg")' "$config" >/dev/null; then
+    fail "default profile must not install the linux-rg package"
+fi
+for pkg in nftables geoclue firejail bpf unbound wireguard-tools; do
+    # shellcheck disable=SC2016
+    assert_jq "$config" '.packages | index($pkg)' "default profile package missing: $pkg" --arg pkg "$pkg"
+done
+assert_jq "$config" 'any(.["custom_commands"][]; contains("policy drop"))' "default profile firewall ruleset missing"
+assert_jq "$config" 'any(.["custom_commands"][]; contains("systemctl enable nftables.service"))' "default profile must enable nftables"
 assert_jq "$config" '.packages | index("chezmoi")' "chezmoi package missing"
 assert_jq "$config" '.packages | index("greetd-tuigreet")' "tuigreet package missing"
 assert_jq "$config" '.packages | index("xdg-desktop-portal-wlr")' "wlroots portal package missing"
@@ -67,7 +79,7 @@ done
 if jq -e '.packages | index("kanata")' "$config" >/dev/null; then
     fail "kanata should be installed by the post-install bootstrap"
 fi
-assert_jq "$config" '.["custom_commands"][] | contains("chezmoi init")' "chezmoi bootstrap command missing"
+assert_jq "$config" 'any(.["custom_commands"][]; contains("chezmoi init"))' "chezmoi bootstrap command missing"
 # archinstall 4.3 reads these names; the hyphenated and spaced forms are ignored silently.
 assert_jq "$config" 'has("custom_commands") and (has("custom-commands") | not)' "custom commands must use the archinstall 4.3 key custom_commands"
 assert_jq "$config" 'has("parallel_downloads") and (has("parallel downloads") | not)' "parallel downloads must use the archinstall 4.3 key parallel_downloads"
@@ -98,6 +110,14 @@ for pkg in amd-ucode nvidia-open-dkms tuned; do
     fi
 done
 assert_jq "$lat_config" 'any(.["custom_commands"][]; contains("machine_name = \"rglat5340\""))' "rglat5340 machine name missing"
+for pkg in nftables geoclue firejail bpf unbound; do
+    if jq -e --arg pkg "$pkg" '.packages | index($pkg)' "$lat_config" >/dev/null; then
+        fail "rglat5340 should keep its current package list, found $pkg"
+    fi
+done
+if jq -e 'any(.["custom_commands"][]; contains("nftables.conf"))' "$lat_config" >/dev/null; then
+    fail "rglat5340 must not gain the default-profile firewall command"
+fi
 
 terra_out="$tmpdir/terra"
 "$installer" \
@@ -132,6 +152,14 @@ assert_jq "$terra_config" '.kernels | index("linux-lts")' "rgam5terra must keep 
 assert_jq "$terra_config" '.kernels | index("linux-rg")' "rgam5terra must install linux-rg (additive with stock kernels)"
 assert_jq "$terra_config" 'any(.["custom_commands"][]; contains("machine_name = \"rgam5terra\""))' "rgam5terra machine name missing"
 assert_jq "$terra_config" 'any(.["custom_commands"][]; contains("have_cuda = \"yes\""))' "rgam5terra CUDA flag missing"
+for pkg in nftables geoclue firejail bpf unbound wireguard-tools; do
+    if jq -e --arg pkg "$pkg" '.packages | index($pkg)' "$terra_config" >/dev/null; then
+        fail "rgam5terra should keep its current package list, found $pkg"
+    fi
+done
+if jq -e 'any(.["custom_commands"][]; contains("nftables.conf"))' "$terra_config" >/dev/null; then
+    fail "rgam5terra must not gain the default-profile firewall command"
+fi
 
 if "$installer" --dry-run --profile nope --target-disk /dev/testdisk --output-dir "$tmpdir/bad-profile" >/dev/null 2>&1; then
     fail "unsupported profile should fail"
