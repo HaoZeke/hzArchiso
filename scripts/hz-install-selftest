@@ -62,6 +62,46 @@ for pkg in nftables geoclue firejail bpf unbound wireguard-tools; do
 done
 assert_jq "$config" 'any(.["custom_commands"][]; contains("policy drop"))' "default profile firewall ruleset missing"
 assert_jq "$config" 'any(.["custom_commands"][]; contains("systemctl enable nftables.service"))' "default profile must enable nftables"
+# The forward chain stays policy drop. Established flows and the local
+# bridges are forwarded. Any other accept would let a new unsolicited
+# packet through to a guest.
+ruleset_cmd=$(jq -r '.custom_commands[] | select(contains("chain forward"))' "$config")
+[ -n "$ruleset_cmd" ] || fail "default profile firewall command missing"
+forward=$(printf '%s\n' "$ruleset_cmd" | awk '
+    /chain forward \{/ { grab = 1 }
+    grab { print }
+    grab && /^  \}/ { exit }
+')
+[ -n "$forward" ] || fail "forward chain missing from the rendered ruleset"
+printf '%s\n' "$forward" | grep -F 'type filter hook forward priority filter; policy drop;' >/dev/null \
+    || fail "forward chain must keep policy drop"
+if printf '%s\n' "$forward" | grep -F 'policy accept' >/dev/null; then
+    fail "forward chain must not switch to policy accept"
+fi
+for rule in \
+    'ct state established,related accept' \
+    'iifname "virbr*" accept' \
+    'iifname "docker0" accept' \
+    'iifname "podman*" accept'
+do
+    printf '%s\n' "$forward" | grep -Fx "    ${rule}" >/dev/null \
+        || fail "forward chain missing rule: ${rule}"
+done
+while IFS= read -r line; do
+    trimmed=${line#"${line%%[![:space:]]*}"}
+    case "$trimmed" in
+        ''|'#'*)
+            ;;
+        'ct state established,related accept'|\
+        'iifname "virbr*" accept'|\
+        'iifname "docker0" accept'|\
+        'iifname "podman*" accept')
+            ;;
+        *accept*)
+            fail "forward chain accepts more than established flows and local bridges: ${trimmed}"
+            ;;
+    esac
+done <<< "$forward"
 assert_jq "$config" '.packages | index("chezmoi")' "chezmoi package missing"
 assert_jq "$config" '.packages | index("greetd-tuigreet")' "tuigreet package missing"
 assert_jq "$config" '.packages | index("xdg-desktop-portal-wlr")' "wlroots portal package missing"
