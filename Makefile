@@ -17,6 +17,7 @@ repoDir=/repo/hzarchiso
 .PHONY: check
 check:
 	./scripts/hzarchiso-profile-check $(buildDir)
+	./scripts/hz-profile-select-selftest
 	./scripts/hzarchiso-usability-selftest $(buildDir)
 	./scripts/hzarchiso-profile-check-selftest
 	./scripts/hzarchiso-aur-repo-check-selftest

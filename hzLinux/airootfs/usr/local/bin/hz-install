@@ -15,6 +15,13 @@ output_dir="/run/hz-install"
 dry_run=0
 slow_network=0
 linux_rg_dir="/opt/hzarchiso/linux-rg"
+profile_set=0
+select_machine=0
+interactive=0
+dmi_dir=""
+kernel_profile=""
+profile_source=""
+profile_detected=""
 
 usage() {
     cat <<'USAGE'
@@ -22,9 +29,17 @@ usage: hz-install --target-disk /dev/DISK [options]
 
 Options:
   --dry-run                 Render archinstall JSON but do not install.
-  --profile NAME            Machine profile: rgx1gen11, rgam5terra, or rglat5340.
+  --profile NAME            Machine profile. The name is resolved by
+                            linux-rg-archiso-profile (generic, rgx1gen11,
+                            rglat5340, surf, rgam5terra; rgSURFLat is surf).
+  --select                  Choose the profile from the machine, not from
+                            the hostname. A terminal asks; otherwise DMI
+                            is read.
+  --interactive             Ask for the profile even when stdin is not a
+                            terminal. Implies --select.
+  --dmi-dir PATH            DMI directory passed to the profile selector.
   --target-disk PATH        Whole disk to partition.
-  --hostname NAME           Installed hostname.
+  --hostname NAME           Installed hostname. This does not select hardware.
   --username NAME           Primary sudo user.
   --timezone ZONE           Installed timezone.
   --console-keymap NAME     Console keymap passed to archinstall.
@@ -48,6 +63,176 @@ need() {
     command -v "$1" >/dev/null 2>&1 || die "missing required command: $1"
 }
 
+# The selector prints four key=value lines. Hardware packages follow
+# "profile". The linux-rg package must contain "kernel_profile".
+selector_path() {
+    local script_dir bundled
+    if [ -n "${LINUX_RG_ARCHISO_PROFILE:-}" ]; then
+        [ -x "$LINUX_RG_ARCHISO_PROFILE" ] || die "profile selector is not executable"
+        printf '%s\n' "$LINUX_RG_ARCHISO_PROFILE"
+        return 0
+    fi
+    script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+    bundled="${script_dir}/../lib/hzarchiso/linux-rg-archiso-profile"
+    [ -x "$bundled" ] || die "profile selector is not installed"
+    printf '%s\n' "$bundled"
+}
+
+apply_selector_output() {
+    local file="$1" line key value
+    local got_profile="" got_kernel="" got_source="" got_detected=""
+    while IFS= read -r line || [ -n "$line" ]; do
+        case "$line" in
+            '' | '#'*)
+                continue
+                ;;
+        esac
+        case "$line" in
+            *=*) ;;
+            *)
+                die "profile selector output is not key=value"
+                ;;
+        esac
+        key=${line%%=*}
+        value=${line#*=}
+        case "$key" in
+            profile) got_profile=$value ;;
+            kernel_profile) got_kernel=$value ;;
+            source) got_source=$value ;;
+            detected) got_detected=$value ;;
+            *) die "profile selector output has an unknown key" ;;
+        esac
+    done <"$file"
+    if [ -z "$got_profile" ] || [ -z "$got_kernel" ] || [ -z "$got_source" ] || [ -z "$got_detected" ]; then
+        die "profile selector output is incomplete"
+    fi
+    profile=$got_profile
+    kernel_profile=$got_kernel
+    profile_source=$got_source
+    profile_detected=$got_detected
+}
+
+accept_selector_pair() {
+    case "$profile_detected" in
+        generic | rgx1gen11 | rglat5340 | surf | rgam5terra) ;;
+        *) die "unsupported detected profile" ;;
+    esac
+    case "$profile_source" in
+        argument | menu | dmi | fallback) ;;
+        *) die "unsupported profile source" ;;
+    esac
+    case "$profile" in
+        generic | rgx1gen11 | rglat5340 | rgam5terra)
+            [ "$kernel_profile" = "$profile" ] || die "kernel profile does not match the machine profile"
+            ;;
+        surf)
+            [ "$kernel_profile" = "rgSURFLat" ] || die "kernel profile does not match the machine profile"
+            ;;
+        *)
+            die "unsupported profile: $profile"
+            ;;
+    esac
+}
+
+run_selector() {
+    local selector out status
+    selector=$(selector_path)
+    out=$(mktemp)
+    set +e
+    "$selector" "$@" >"$out"
+    status=$?
+    set -e
+    if [ "$status" -ne 0 ]; then
+        rm -f "$out"
+        die "profile selector failed"
+    fi
+    apply_selector_output "$out"
+    rm -f "$out"
+    accept_selector_pair
+}
+
+write_profile_env() {
+    local path="$output_dir/linux-rg-profile.env"
+    printf 'profile=%s\nkernel_profile=%s\nsource=%s\ndetected=%s\n' \
+        "$profile" "$kernel_profile" "$profile_source" "$profile_detected" >"$path"
+    chmod 600 "$path"
+}
+
+package_has_kernel_profile() {
+    local pkg="$1" want="$2" listed
+    if command -v bsdtar >/dev/null 2>&1; then
+        listed=$(bsdtar -tf "$pkg") || return 1
+    elif command -v tar >/dev/null 2>&1; then
+        listed=$(tar -tf "$pkg") || return 1
+    else
+        die "missing required command: tar"
+    fi
+    printf '%s\n' "$listed" | grep -F -x -q -- "usr/share/linux-rg/profiles/${want}.config"
+}
+
+# rgam5terra installs linux-rg beside the stock kernels. The package is
+# accepted only when it was built for the selected kernel profile.
+# strict=1 is a real install and requires both packages. A dry-run with
+# an empty directory still renders. A directory that already holds a
+# package must hold the matching pair.
+prepare_linux_rg_repo() {
+    local strict="$1"
+    local pkg base local_repo
+    local -a rg_pkgs=()
+    local has_kernel=0
+    local has_headers=0
+    if [ "$profile" != "rgam5terra" ]; then
+        return 0
+    fi
+    if [ ! -d "$linux_rg_dir" ]; then
+        if [ "$strict" -eq 1 ]; then
+            die "rgam5terra needs linux-rg and linux-rg-headers packages in $linux_rg_dir"
+        fi
+        return 0
+    fi
+    shopt -s nullglob
+    rg_pkgs=("$linux_rg_dir"/linux-rg-[0-9]*.pkg.tar.* "$linux_rg_dir"/linux-rg-headers-[0-9]*.pkg.tar.*)
+    shopt -u nullglob
+    if [ "${#rg_pkgs[@]}" -gt 0 ]; then
+        rg_pkgs=("${rg_pkgs[@]/%.sig/}")
+    fi
+    for pkg in "${rg_pkgs[@]}"; do
+        [ -f "$pkg" ] || continue
+        base=${pkg##*/}
+        case "$base" in
+            linux-rg-headers-[0-9]*)
+                has_headers=1
+                ;;
+            linux-rg-[0-9]*)
+                has_kernel=1
+                if ! package_has_kernel_profile "$pkg" "$kernel_profile"; then
+                    die "linux-rg package does not contain the ${kernel_profile} profile: ${base}"
+                fi
+                ;;
+        esac
+    done
+    if [ "$has_kernel" -eq 0 ] && [ "$has_headers" -eq 0 ]; then
+        if [ "$strict" -eq 1 ]; then
+            die "rgam5terra needs linux-rg and linux-rg-headers packages in $linux_rg_dir"
+        fi
+        return 0
+    fi
+    if [ "$has_kernel" -ne 1 ] || [ "$has_headers" -ne 1 ]; then
+        die "rgam5terra needs linux-rg and linux-rg-headers packages in $linux_rg_dir"
+    fi
+    if [ "$strict" -eq 0 ]; then
+        return 0
+    fi
+    local_repo="$output_dir/linux-rg-repo"
+    install -d -m 0755 "$local_repo"
+    cp -f "${rg_pkgs[@]}" "$local_repo"/
+    repo-add -q "$local_repo/hzlinuxrg.db.tar.gz" "$local_repo"/linux-rg-*.pkg.tar.* >/dev/null
+    if ! grep -q '^\[hzlinuxrg\]' /etc/pacman.conf; then
+        printf '\n[hzlinuxrg]\nSigLevel = Optional TrustAll\nServer = file://%s\n' "$local_repo" >>/etc/pacman.conf
+    fi
+    pacman -Sy >/dev/null
+}
+
 while [ "$#" -gt 0 ]; do
     case "$1" in
         --dry-run)
@@ -62,8 +247,28 @@ while [ "$#" -gt 0 ]; do
             linux_rg_dir=${2:-}
             shift 2
             ;;
+        --select)
+            select_machine=1
+            shift
+            ;;
+        --interactive)
+            interactive=1
+            select_machine=1
+            shift
+            ;;
+        --dmi-dir)
+            if [ "$#" -lt 2 ] || [ -z "${2:-}" ]; then
+                die "--dmi-dir needs a directory"
+            fi
+            dmi_dir=$2
+            shift 2
+            ;;
         --profile)
-            profile=${2:-}
+            if [ "$#" -lt 2 ] || [ -z "${2:-}" ]; then
+                die "--profile needs a name"
+            fi
+            profile=$2
+            profile_set=1
             shift 2
             ;;
         --target-disk)
@@ -110,22 +315,40 @@ while [ "$#" -gt 0 ]; do
     esac
 done
 
-case "$profile" in
-    rgx1gen11 | rgam5terra | rglat5340)
-        ;;
-    *)
-        die "unsupported profile: $profile"
-        ;;
-esac
-
-if [ "$profile" = "rgam5terra" ]; then
-    [ "$hostname_set" -eq 0 ] && hostname="rgam5terra"
-    [ "$machine_name_set" -eq 0 ] && machine_name="rgam5terra"
+if [ "$profile_set" -eq 1 ] && [ "$select_machine" -eq 1 ]; then
+    die "use either --profile or --select"
 fi
 
-if [ "$profile" = "rglat5340" ]; then
-    [ "$hostname_set" -eq 0 ] && hostname="rglat5340"
-    [ "$machine_name_set" -eq 0 ] && machine_name="rglat5340"
+selector_args=()
+if [ -n "$dmi_dir" ]; then
+    selector_args+=(--dmi-dir "$dmi_dir")
+fi
+
+if [ "$profile_set" -eq 1 ]; then
+    run_selector --profile "$profile" "${selector_args[@]}"
+elif [ "$select_machine" -eq 1 ]; then
+    if [ "$interactive" -eq 1 ]; then
+        run_selector --interactive "${selector_args[@]}"
+    else
+        run_selector "${selector_args[@]}"
+    fi
+elif [ -n "${LINUX_RG_ARCHISO_PROFILE_ENV:-}" ]; then
+    [ -f "$LINUX_RG_ARCHISO_PROFILE_ENV" ] || die "profile selector env file not found"
+    apply_selector_output "$LINUX_RG_ARCHISO_PROFILE_ENV"
+    accept_selector_pair
+else
+    # The default install target stays the ThinkPad profile. The selector
+    # still resolves it, so the kernel profile is explicit.
+    run_selector --profile "$profile" "${selector_args[@]}"
+fi
+
+# The installed name follows the kernel profile from the selector.
+# A hostname never chooses the hardware packages.
+if [ "$hostname_set" -eq 0 ]; then
+    hostname=$kernel_profile
+fi
+if [ "$machine_name_set" -eq 0 ]; then
+    machine_name=$kernel_profile
 fi
 
 [ -n "$target_disk" ] || die "--target-disk is required"
@@ -427,6 +650,24 @@ nft --check --file \"\$tmp\" && install -m 0644 \"\$tmp\" /etc/nftables.conf && 
               "wireguard-tools",
               "xdg-user-dirs"
             ]
+          elif $profile == "surf" then
+            .packages += [
+              "intel-ucode",
+              "sof-firmware",
+              "alsa-ucm-conf",
+              "intel-media-driver",
+              "vulkan-intel",
+              "intel-gpu-tools",
+              "dunst",
+              "i3status-rust",
+              "rofi",
+              "mako",
+              "lxsession",
+              "xsettingsd",
+              "inetutils",
+              "wireguard-tools",
+              "xdg-user-dirs"
+            ]
           else
             .
           end
@@ -462,8 +703,10 @@ render_creds() {
 }
 
 if [ "$dry_run" -eq 1 ]; then
+    prepare_linux_rg_repo 0
     render_config >"$config_path"
     render_creds "CHANGEME" "CHANGEME" "CHANGEME" >"$creds_path"
+    write_profile_env
     chmod 600 "$config_path" "$creds_path"
     printf 'rendered %s\n' "$config_path"
     printf 'rendered %s\n' "$creds_path"
@@ -487,6 +730,7 @@ printf '\n' >&2
 
 render_config >"$config_path"
 render_creds "$root_password" "$user_password" "$disk_password" >"$creds_path"
+write_profile_env
 chmod 600 "$config_path" "$creds_path"
 
 # A network that drops NTP (UDP 123) leaves systemd-time-wait-sync running
@@ -510,30 +754,7 @@ fi
 # linux-rg is not in the Arch repositories. Serve the packages from a local
 # repository on the live system only, so the installed pacman.conf never
 # points at a path that disappears after reboot. Missing packages fail closed.
-if [ "$profile" = "rgam5terra" ]; then
-    shopt -s nullglob
-    rg_pkgs=("$linux_rg_dir"/linux-rg-[0-9]*.pkg.tar.* "$linux_rg_dir"/linux-rg-headers-[0-9]*.pkg.tar.*)
-    shopt -u nullglob
-    rg_pkgs=("${rg_pkgs[@]/%.sig/}")
-    has_kernel=0
-    has_headers=0
-    for pkg in "${rg_pkgs[@]}"; do
-        case "${pkg##*/}" in
-            linux-rg-headers-[0-9]*) has_headers=1 ;;
-            linux-rg-[0-9]*) has_kernel=1 ;;
-        esac
-    done
-    [ "$has_kernel" -eq 1 ] && [ "$has_headers" -eq 1 ] \
-        || die "rgam5terra needs linux-rg and linux-rg-headers packages in $linux_rg_dir"
-    local_repo="$output_dir/linux-rg-repo"
-    install -d -m 0755 "$local_repo"
-    cp -f "${rg_pkgs[@]}" "$local_repo"/
-    repo-add -q "$local_repo/hzlinuxrg.db.tar.gz" "$local_repo"/linux-rg-*.pkg.tar.* >/dev/null
-    if ! grep -q '^\[hzlinuxrg\]' /etc/pacman.conf; then
-        printf '\n[hzlinuxrg]\nSigLevel = Optional TrustAll\nServer = file://%s\n' "$local_repo" >>/etc/pacman.conf
-    fi
-    pacman -Sy >/dev/null
-fi
+prepare_linux_rg_repo 1
 if ! pacman-key --list-keys >/dev/null 2>&1; then
     printf 'hz-install: pacman keyring is not initialized; initializing\n' >&2
     systemctl stop pacman-init.service 2>/dev/null || true

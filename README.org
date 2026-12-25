@@ -24,17 +24,30 @@ Target profiles are selected with ~--profile~:
 
 - ~rgx1gen11~ keeps the ThinkPad laptop defaults and remains the default when
   no profile is specified.
+- ~generic~ keeps that shared package list for a machine the selector does
+  not recognize. It does not add the desktop GPU stack.
 - ~rglat5340~ selects the Dell Latitude 5340 that replaces ~rgx1gen11~. It
   keeps the ~rgx1gen11~ defaults, including the America/Chicago timezone, and
   sets hostname and machine name to ~rglat5340~. It adds ~intel-ucode~,
   ~sof-firmware~ and ~alsa-ucm-conf~ for the SOF audio DSP, and
   ~intel-media-driver~, ~vulkan-intel~ and ~intel-gpu-tools~ for Iris Xe.
+- ~surf~ selects the Dell Latitude 7430. Its kernel profile is ~rgSURFLat~.
+  The hardware packages match the other Latitude. When no hostname is given,
+  the installed name is ~rgSURFLat~.
 - ~rgam5terra~ selects the Terra AM5 desktop target with AMD microcode,
   ~linux-rg~ / ~linux-rg-headers~ (prebuilt into the ~hzarchiso~ custom repo),
   NVIDIA open DKMS drivers, NVIDIA userspace/OpenCL tooling, and tuned. It
   omits laptop-only target packages such as ~tlp~, ~tlp-rdw~, and ~thermald~.
   Install kernels are stock ~linux~, ~linux-lts~, and ~linux-rg~ (additive;
   stock kernels remain for rollback and dual-vendor safety).
+
+~linux-rg-archiso-profile~ resolves the profile. ~--profile~ passes a name
+through it, including the ~rgSURFLat~ alias. ~--select~ reads DMI, or asks
+on a terminal. The hostname is only the installed name. It does not choose
+hardware packages. A dry-run also writes ~linux-rg-profile.env~ beside the
+JSON, with ~profile~, ~kernel_profile~, ~source~, and ~detected~. For
+~rgam5terra~, a ~linux-rg~ package in ~--linux-rg-dir~ is used only when
+that package contains ~usr/share/linux-rg/profiles/rgam5terra.config~.
 
 ** Best path (dual Intel+AMD live media + linux-rg + 16GB USB + elja)
 
@@ -86,6 +99,8 @@ The current profile emphasizes:
   nvme-cli, tlp, thermald, zram-generator
 - rglat5340 target tooling: intel-ucode, sof-firmware, alsa-ucm-conf,
   intel-media-driver, vulkan-intel, intel-gpu-tools
+- surf target tooling: the same Intel audio and media packages, with kernel
+  profile rgSURFLat
 - rgam5terra target tooling: amd-ucode, linux-rg, linux-rg-headers,
   nvidia-open-dkms, nvidia-utils, nvidia-settings, opencl-nvidia, tuned,
   tuned-ppd
