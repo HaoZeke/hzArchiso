@@ -2,7 +2,7 @@
 # Build hzArchiso live ISO on a *native* Arch host (no Docker/podman).
 #
 # Run this yourself — needs your sudo for /repo/hzarchiso and mkarchiso.
-# Stock kernels only; no linux-rg prebuilts required (aurpkgs must not list linux-rg
+# Stock kernels by default; no linux-rg prebuilts required (aurpkgs must not list linux-rg
 # unless HZARCHISO_PREBUILT_DIR is set).
 #
 # Usage:
@@ -17,6 +17,9 @@
 #   CLEAN_WORK=1                sudo rm -rf work dir first
 #   HZARCHISO_INSTALL_BUILT=1   pacman -U built AUR pkgs on builder (default 1)
 #   HZARCHISO_PREBUILT_DIR=...  only if you inject non-AUR packages
+#   HZARCHISO_LINUX_RG_DIR=...  linux-rg packages for an optional second live
+#                               kernel (default: HZARCHISO_PREBUILT_DIR if it
+#                               holds linux-rg)
 #   HZARCHISO_BUILD_LOG=...     log path (default out/build-iso-native.log)
 #
 # Output:  <repo>/out/*.iso
@@ -119,7 +122,7 @@ printf '==> mkarchiso (sudo; long step)\n'
 if [ "${CLEAN_WORK:-0}" = 1 ] && [ -e "$work_dir" ]; then
     sudo rm -rf -- "$work_dir"
 fi
-sudo mkarchiso -v -w "$work_dir" -o "$out_dir" hzLinux
+./scripts/hzarchiso-mkarchiso hzLinux "$work_dir" "$out_dir"
 
 printf '==> artifacts\n'
 ls -lh "$out_dir"

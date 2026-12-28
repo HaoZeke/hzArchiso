@@ -1,0 +1,114 @@
+#!/usr/bin/env bash
+# Checks the optional linux-rg live kernel with package stubs. mkarchiso and
+# sudo are stubs too, so this needs neither root nor an Arch host.
+set -euo pipefail
+
+repo_root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+profile="$repo_root/hzLinux"
+render="$repo_root/scripts/hzarchiso-linux-rg-profile"
+build="$repo_root/scripts/hzarchiso-mkarchiso"
+
+fail() {
+    printf 'FAIL: %s\n' "$*" >&2
+    exit 1
+}
+
+expect_fail() {
+    local pattern="$1" out
+    shift
+    if out=$("$@" 2>&1); then
+        fail "expected a failure: $pattern"
+    fi
+    grep -q -- "$pattern" <<<"$out" || fail "missing failure pattern: $pattern"
+}
+
+tmpdir=$(mktemp -d)
+trap 'rm -rf "$tmpdir"' EXIT
+mkdir "$tmpdir/bin"
+cat >"$tmpdir/bin/repo-add" <<'STUB'
+#!/bin/sh
+for arg; do case "$arg" in *.db.tar.gz) : >"$arg" ;; esac; done
+STUB
+printf '#!/bin/sh\nexec "$@"\n' >"$tmpdir/bin/sudo"
+# Keeps the profile it was given, because the wrapper deletes it afterwards.
+cat >"$tmpdir/bin/mkarchiso" <<'STUB'
+#!/bin/sh
+printf '%s\n' "$*" >"$FAKE_OUT/args"
+for profile; do :; done
+cp -a "$profile" "$FAKE_OUT/profile"
+STUB
+chmod +x "$tmpdir/bin/"*
+export PATH="$tmpdir/bin:$PATH"
+unset HZARCHISO_LINUX_RG_DIR HZARCHISO_PREBUILT_DIR
+
+run_build() {
+    export FAKE_OUT="$tmpdir/$1"
+    shift
+    mkdir "$FAKE_OUT"
+    env "$@" "$build" "$profile" "$tmpdir/work" "$tmpdir/iso" >"$FAKE_OUT/log" 2>&1 \
+        || fail "build failed: $(cat "$FAKE_OUT/log")"
+}
+
+packages="$tmpdir/packages"
+mkdir "$packages" "$tmpdir/empty"
+for version in 7.4-9 7.4-15; do
+    : >"$packages/linux-rg-$version-x86_64.pkg.tar.zst"
+    : >"$packages/linux-rg-$version-x86_64.pkg.tar.zst.sig"
+    : >"$packages/linux-rg-headers-$version-x86_64.pkg.tar.zst"
+done
+
+# A build without packages gets the checked-in profile and has no linux-rg.
+run_build stock
+diff -r --no-dereference "$profile" "$FAKE_OUT/profile" >/dev/null || fail "a default build changed the profile"
+grep -qx -- "-v -w $tmpdir/work -o $tmpdir/iso $profile" "$FAKE_OUT/args" \
+    || fail "a default build changed the mkarchiso call"
+if grep -rq 'linux-rg' "$profile/efiboot" "$profile/syslinux" "$profile/packages.x86_64"; then
+    fail "the default profile mentions linux-rg"
+fi
+run_build stock-prebuilt HZARCHISO_PREBUILT_DIR="$tmpdir/empty"
+diff -r --no-dereference "$profile" "$FAKE_OUT/profile" >/dev/null \
+    || fail "a prebuilt directory without linux-rg changed the profile"
+run_build stock-forced HZARCHISO_PREBUILT_DIR="$packages" HZARCHISO_LINUX_RG_DIR=
+diff -r --no-dereference "$profile" "$FAKE_OUT/profile" >/dev/null \
+    || fail "an empty HZARCHISO_LINUX_RG_DIR did not turn linux-rg off"
+printf 'pass: default build\n'
+
+for variable in HZARCHISO_LINUX_RG_DIR HZARCHISO_PREBUILT_DIR; do
+    run_build "$variable" "$variable=$packages"
+    got="$FAKE_OUT/profile"
+    grep -q -- "-w $tmpdir/work/linux-rg-7.4-15 " "$FAKE_OUT/args" || fail "linux-rg shares the stock work directory"
+    for name in linux-rg linux-rg-headers; do
+        grep -qx "$name" "$got/packages.x86_64" || fail "$name is not in the package list"
+    done
+    (cd "$got/linux-rg-repo" && printf '%s\n' *.zst) >"$tmpdir/repo-files"
+    printf '%s\n' linux-rg-7.4-15-x86_64.pkg.tar.zst linux-rg-headers-7.4-15-x86_64.pkg.tar.zst \
+        | diff - "$tmpdir/repo-files" >/dev/null || fail "the repository does not hold the newest version only"
+    [ "$(grep -Ec '^[[:space:]]*\[' "$got/pacman.conf")" -eq "$(($(grep -Ec '^[[:space:]]*\[' "$profile/pacman.conf") + 1))" ] \
+        || fail "a pacman repository was lost"
+    [ "$(grep -E '^\[' "$got/pacman.conf" | sed -n 2p)" = '[hzlinuxrg]' ] || fail "hzlinuxrg is not the first repository"
+    cmp -s "$profile/efiboot/loader/loader.conf" "$got/efiboot/loader/loader.conf" || fail "the UEFI default changed"
+    grep -qx 'DEFAULT arch64' "$got/syslinux/archiso_sys.cfg" || fail "the BIOS default changed"
+    # Only the kernel and its initramfs differ from the stock entry.
+    diff <(grep -vE '^(#|title|sort-key)' "$profile/efiboot/loader/entries/01-archiso-x86_64-linux.conf") \
+        <(grep -vE '^(#|title|sort-key)' "$got/efiboot/loader/entries/04-archiso-x86_64-linux-rg.conf" \
+            | sed -e 's/vmlinuz-linux-rg/vmlinuz-linux/' -e 's/initramfs-linux-rg/initramfs-linux/') >/dev/null \
+        || fail "the UEFI entry differs in more than the kernel"
+    diff <(awk '$1 == "LABEL" { grab = ($2 == "arch64") } grab && /^(LINUX|INITRD|APPEND)/' "$profile/syslinux/archiso_sys-linux.cfg") \
+        <(grep -E '^(LINUX|INITRD|APPEND)' "$got/syslinux/archiso_sys-linux-rg.cfg" \
+            | sed -e 's/vmlinuz-linux-rg/vmlinuz-linux/' -e 's/initramfs-linux-rg/initramfs-linux/') >/dev/null \
+        || fail "the BIOS entry differs in more than the kernel"
+done
+printf 'pass: build with linux-rg\n'
+
+rm "$packages/linux-rg-headers-7.4-15-x86_64.pkg.tar.zst"
+"$render" "$profile" "$packages" "$tmpdir/no-headers" >/dev/null 2>"$tmpdir/note"
+grep -q 'no linux-rg-headers 7.4-15' "$tmpdir/note" || fail "no note about missing headers"
+if grep -qx 'linux-rg-headers' "$tmpdir/no-headers/packages.x86_64"; then
+    fail "headers of another version were used"
+fi
+expect_fail 'no linux-rg package' env HZARCHISO_LINUX_RG_DIR="$tmpdir/empty" "$build" "$profile" "$tmpdir/work" "$tmpdir/iso"
+expect_fail 'missing linux-rg package directory' env HZARCHISO_LINUX_RG_DIR="$tmpdir/none" "$build" "$profile" "$tmpdir/work" "$tmpdir/iso"
+expect_fail 'destination already exists' "$render" "$profile" "$packages" "$tmpdir/empty"
+printf 'pass: missing packages\n'
+
+printf 'ok\n'

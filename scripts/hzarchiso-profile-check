@@ -18,6 +18,38 @@ require_file() {
     fi
 }
 
+# Stock linux stays the default, and linux-rg has a boot entry exactly when
+# the image has that kernel.
+check_boot_kernels() {
+    local rg_loader="$profile/efiboot/loader/entries/04-archiso-x86_64-linux-rg.conf"
+    local rg_syslinux="$profile/syslinux/archiso_sys-linux-rg.cfg"
+    local rg_preset="$profile/airootfs/etc/mkinitcpio.d/linux-rg.preset"
+    local default_entry file
+
+    default_entry=$(awk '$1 == "default" { print $2 }' "$profile/efiboot/loader/loader.conf" 2>/dev/null || true)
+    grep -Eq '^linux[[:space:]].*/vmlinuz-linux$' "$profile/efiboot/loader/entries/${default_entry:-none}" 2>/dev/null \
+        || fail "the systemd-boot default entry does not boot stock linux"
+    default_entry=$(awk '$1 == "DEFAULT" { print $2 }' "$profile/syslinux/archiso_sys.cfg" 2>/dev/null || true)
+    awk -v label="$default_entry" '
+        $1 == "LABEL" { grab = ($2 == label) }
+        grab && $1 == "LINUX" && $2 ~ /\/vmlinuz-linux$/ { found = 1 }
+        END { exit found ? 0 : 1 }
+    ' "$profile/syslinux/archiso_sys-linux.cfg" 2>/dev/null \
+        || fail "the syslinux default entry does not boot stock linux"
+
+    if grep -qx 'linux-rg' "$profile/packages.x86_64"; then
+        grep -Eq '^[[:space:]]*\[hzlinuxrg\]' "$profile/pacman.conf" \
+            || fail "missing hzlinuxrg repository for linux-rg"
+        for file in "$rg_loader" "$rg_syslinux" "$rg_preset"; do
+            grep -q 'vmlinuz-linux-rg' "$file" 2>/dev/null || fail "linux-rg is not booted by: $file"
+        done
+        grep -qx 'INCLUDE archiso_sys-linux-rg.cfg' "$profile/syslinux/archiso_sys.cfg" \
+            || fail "the syslinux menu does not include the linux-rg entry"
+    elif grep -rlE 'vmlinuz-linux-rg|archiso_sys-linux-rg' "$profile/efiboot" "$profile/syslinux" >/dev/null 2>&1; then
+        fail "linux-rg boot entry without the linux-rg package"
+    fi
+}
+
 require_file "$profile/packages.x86_64"
 require_file "$profile/pacman.conf"
 require_file "$profile/profiledef.sh"
@@ -59,6 +91,10 @@ if [ "$failures" -eq 0 ]; then
             aur_packages=""
             if [ -f "$aur_packages_file" ]; then
                 aur_packages=$(awk '!/^[[:space:]]*($|#)/ { print $1 }' "$aur_packages_file" | sort -u)
+            fi
+            # The linux-rg overlay brings its own repository.
+            if grep -Eq '^[[:space:]]*\[hzlinuxrg\]' "$profile/pacman.conf"; then
+                aur_packages=$(printf '%s\n' "$aur_packages" linux-rg linux-rg-headers | sort -u)
             fi
             unavailable=$(
                 comm -23 \
@@ -123,6 +159,8 @@ if [ "$failures" -eq 0 ]; then
     if [[ ! "$install_dir" =~ ^[a-z0-9]{1,8}$ ]]; then
         fail "invalid install_dir: ${install_dir:-<unset>}"
     fi
+
+    check_boot_kernels
 
     if [ -d "$profile/airootfs" ]; then
         while IFS= read -r executable; do

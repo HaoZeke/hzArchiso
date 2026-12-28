@@ -63,7 +63,7 @@ are insufficient; the container *is* the Arch-capable builder.
 | Topic | Choice |
 | Live ISO architecture | ~x86_64~ only (no aarch64/ARM ISO) |
 | Dual-vendor hardware | Ship both ~intel-ucode~ and ~amd-ucode~; EFI/syslinux/GRUB early-load *both* microcode images before the stock live ~initramfs-linux.img~ |
-| Live boot kernel | Stock Arch ~linux~ only (~vmlinuz-linux~ / ~initramfs-linux.img~). Not an AMD-only / znver5-only sole live kernel. ~linux-rg~ may be *packaged* on the ISO for offline install but does not replace the live boot entry |
+| Live boot kernel | Stock Arch ~linux~ (~vmlinuz-linux~ / ~initramfs-linux.img~) is always the default entry. Not an AMD-only / znver5-only sole live kernel. A build with ~linux-rg~ packages adds a second, optional entry, see [[*Optional linux-rg live kernel][Optional linux-rg live kernel]] |
 | Terra install kernels | ~linux~, ~linux-lts~, and ~linux-rg~ (additive). ~hz-install --profile rgam5terra~ also adds ~linux-rg-headers~, ~amd-ucode~, NVIDIA open DKMS stack, and ~tuned~ / ~tuned-ppd~ |
 | How ~linux-rg~ is produced | In Arch container: ~LINUX_RG_PROFILE=rgam5terra makepkg~ from the ~linux-rg~ tree (not on AUR). Packages land in ~HZARCHISO_PREBUILT_DIR~ |
 | How packages enter hzArchiso | ~aurpkgs.txt~ lists ~linux-rg~ and ~linux-rg-headers~; ~make aur-repo~ injects matching ~${pkg}-[0-9]*.pkg.tar*~ from ~HZARCHISO_PREBUILT_DIR~ into ~file:///repo/hzarchiso~. Missing prebuilts fail closed: ~missing prebuilt package for non-AUR package: linux-rg~ |
@@ -369,6 +369,33 @@ docker run --rm --privileged \
     ls -lh out/
   '
 #+end_src
+
+** Optional linux-rg live kernel
+A build with ~linux-rg~ packages puts a second kernel on the ISO and a second
+install medium entry in the UEFI (systemd-boot) and BIOS (syslinux) menus.
+Stock ~linux~ stays the default in both:
+
+#+begin_src bash
+# holds linux-rg-VERSION-x86_64.pkg.tar.zst, and linux-rg-headers to match
+HZARCHISO_LINUX_RG_DIR=/path/to/packages make build
+#+end_src
+
+- The directory can also be a pacman repository. Any version works, and the
+  newest one is used.
+- When the variable is unset, ~HZARCHISO_PREBUILT_DIR~ is used if it holds a
+  ~linux-rg~ package. Set the variable to an empty value to leave ~linux-rg~
+  out. When it names a directory without a package, the build stops.
+- A kernel that was built for one machine profile may not boot on another
+  machine. The stock entry does.
+- Without headers of the same version, DKMS modules are built for the stock
+  kernel only.
+- With no ~linux-rg~ package, the profile is built as it is: one kernel, no
+  ~linux-rg~ entry.
+- The kernel, the packages and the entries come from ~overlays/linux-rg~ and
+  go into a temporary copy of the profile. The work directory is
+  ~work/linux-rg-VERSION~, apart from the stock one. The ISO name does not
+  change, so pass another ~outDir~ to keep both images.
+- The persistent entry and the PXE entries boot stock ~linux~.
 
 The ~build~ target compiles ~hz-install-tui~ into
 ~hzLinux/airootfs/usr/local/bin/hz-install-tui~, validates the profile, and runs
