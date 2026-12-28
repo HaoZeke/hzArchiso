@@ -40,6 +40,7 @@ systemctl enable pacman-init.service choose-mirror.service
 # Added
 systemctl enable NetworkManager.service \
     greetd.service \
+    nftables.service \
     thermald.service \
     udisks2.service
 

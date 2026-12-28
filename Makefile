@@ -24,6 +24,7 @@ check:
 	./scripts/hzarchiso-aur-repo-build-selftest
 	./scripts/hz-persist-selftest
 	./scripts/hzarchiso-linux-rg-selftest
+	./scripts/hzarchiso-live-selftest $(buildDir)
 
 # Formats loopback images, so it needs root, loop devices and dm-crypt.
 .PHONY: persist-check

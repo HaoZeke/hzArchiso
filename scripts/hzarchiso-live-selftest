@@ -1,0 +1,52 @@
+#!/usr/bin/env bash
+# Checks the live session firewall. The ruleset is loaded in a network
+# namespace of its own when nft and unprivileged namespaces are available.
+set -euo pipefail
+
+repo_root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+profile=${1:-"$repo_root/hzLinux"}
+airootfs="$profile/airootfs"
+
+fail() {
+    printf 'FAIL: %s\n' "$*" >&2
+    exit 1
+}
+
+tmpdir=$(mktemp -d)
+trap 'rm -rf "$tmpdir"' EXIT
+
+check_firewall() {
+    local rule input
+    if ! command -v nft >/dev/null 2>&1 || ! unshare -rn true 2>/dev/null; then
+        printf 'skip: firewall ruleset; it needs nft and a network namespace\n'
+        return
+    fi
+    cp "$airootfs/usr/local/share/hzarchiso/nftables.conf" "$tmpdir/shared.conf"
+    sed "s|/usr/local/share/hzarchiso/nftables.conf|$tmpdir/shared.conf|" \
+        "$airootfs/etc/nftables.conf" >"$tmpdir/live.conf"
+    # The second load is what a restart of nftables.service does.
+    # shellcheck disable=SC2016
+    unshare -rn sh -c 'nft -f "$1" && nft -f "$1" && nft list ruleset' _ "$tmpdir/live.conf" \
+        >"$tmpdir/ruleset" || fail "nft rejects the live ruleset"
+    input=$(awk '/chain input \{/ { grab = 1 } grab { print } grab && /^\t\}/ { exit }' "$tmpdir/ruleset")
+    grep -q 'policy drop;' <<<"$input" || fail "the inbound policy is not drop"
+    # Every accept rule must be one of these.
+    while IFS= read -r rule; do
+        case "$rule" in
+            'udp dport 41641 accept comment "tailscale direct"' | \
+            'ct state established,related accept' | 'iif "lo" accept' | \
+            'ip protocol icmp accept' | 'ip6 nexthdr ipv6-icmp accept' | \
+            'iifname "tailscale0" accept' | 'iifname "virbr*" accept comment "libvirt bridge"' | \
+            'iifname "docker0" accept comment "docker bridge"' | \
+            'iifname "podman*" accept comment "podman bridge"')
+                printf '%s\n' "$rule" >>"$tmpdir/accepted"
+                ;;
+            *) fail "unexpected inbound accept rule: $rule" ;;
+        esac
+    done < <(grep -w accept <<<"$input" | sed 's/^[[:space:]]*//')
+    [ "$(sort -u "$tmpdir/accepted" | wc -l)" -eq 9 ] || fail "an inbound accept rule is missing"
+    printf 'pass: firewall ruleset\n'
+}
+
+check_firewall
+printf 'ok\n'

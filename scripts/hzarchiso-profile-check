@@ -50,6 +50,29 @@ check_boot_kernels() {
     fi
 }
 
+# The live session loads the ruleset of the installed system, and one rule
+# for direct Tailscale connections.
+check_live_firewall() {
+    local shared="$profile/airootfs/usr/local/share/hzarchiso/nftables.conf"
+    local live="$profile/airootfs/etc/nftables.conf"
+    local rule
+
+    grep -qx 'nftables' "$profile/packages.x86_64" || fail "missing live firewall package: nftables"
+    grep -q 'hook input priority filter; policy drop;' "$shared" 2>/dev/null \
+        || fail "the inbound firewall policy is not drop: $shared"
+    for rule in 'ct state established,related accept' 'iif lo accept' \
+        'ip protocol icmp accept' 'ip6 nexthdr ipv6-icmp accept' \
+        'iifname "tailscale0"' 'iifname "virbr*"' 'iifname "docker0"' 'iifname "podman*"'; do
+        grep -qF "$rule" "$shared" 2>/dev/null || fail "missing firewall rule: $rule"
+    done
+    grep -qx 'include "/usr/local/share/hzarchiso/nftables.conf"' "$live" 2>/dev/null \
+        || fail "the live firewall does not load the shared ruleset: $live"
+    grep -q '^insert rule inet filter input udp dport 41641 accept' "$live" 2>/dev/null \
+        || fail "missing live firewall rule: udp dport 41641"
+    grep -Eq '^[^#]*nftables\.service' "$profile/airootfs/root/customize_airootfs.sh" 2>/dev/null \
+        || fail "nftables.service is not enabled in the live session"
+}
+
 require_file "$profile/packages.x86_64"
 require_file "$profile/pacman.conf"
 require_file "$profile/profiledef.sh"
@@ -161,6 +184,7 @@ if [ "$failures" -eq 0 ]; then
     fi
 
     check_boot_kernels
+    check_live_firewall
 
     if [ -d "$profile/airootfs" ]; then
         while IFS= read -r executable; do

@@ -175,6 +175,7 @@ zram-generator
 # Networking
 mosh
 networkmanager
+nftables
 
 # Navigation
 caja

@@ -16,6 +16,7 @@ make_profile() {
 base
 mkinitcpio
 mkinitcpio-archiso
+nftables
 sway
 EOF
     cat >"$profile/pacman.conf" <<'EOF'
@@ -44,6 +45,11 @@ EOF
     printf 'DEFAULT arch64\nINCLUDE archiso_sys-linux.cfg\n' >"$profile/syslinux/archiso_sys.cfg"
     printf 'LABEL arch64\nLINUX /%%INSTALL_DIR%%/boot/x86_64/vmlinuz-linux\n' \
         >"$profile/syslinux/archiso_sys-linux.cfg"
+    mkdir -p "$profile/airootfs/etc" "$profile/airootfs/root" "$profile/airootfs/usr/local/share/hzarchiso"
+    cp "$repo_root/hzLinux/airootfs/usr/local/share/hzarchiso/nftables.conf" \
+        "$profile/airootfs/usr/local/share/hzarchiso/nftables.conf"
+    cp "$repo_root/hzLinux/airootfs/etc/nftables.conf" "$profile/airootfs/etc/nftables.conf"
+    printf 'systemctl enable nftables.service\n' >"$profile/airootfs/root/customize_airootfs.sh"
 }
 
 assert_passes() {
@@ -118,6 +124,25 @@ missing_perm="$tmpdir/missing-perm"
 make_profile "$missing_perm"
 sed -i '/hz-install/d' "$missing_perm/profiledef.sh"
 assert_fails "$missing_perm" 'missing file_permissions'
+
+open_firewall="$tmpdir/open-firewall"
+make_profile "$open_firewall"
+sed -i '/hook input/s/policy drop/policy accept/' \
+    "$open_firewall/airootfs/usr/local/share/hzarchiso/nftables.conf"
+assert_fails "$open_firewall" 'inbound firewall policy is not drop'
+
+no_tailscale="$tmpdir/no-tailscale"
+make_profile "$no_tailscale"
+sed -i '/tailscale0/d' "$no_tailscale/airootfs/usr/local/share/hzarchiso/nftables.conf"
+sed -i '/41641/d' "$no_tailscale/airootfs/etc/nftables.conf"
+assert_fails "$no_tailscale" 'missing firewall rule: iifname "tailscale0"'
+assert_fails "$no_tailscale" 'missing live firewall rule: udp dport 41641'
+
+firewall_off="$tmpdir/firewall-off"
+make_profile "$firewall_off"
+sed -i '/nftables/d' "$firewall_off/airootfs/root/customize_airootfs.sh" "$firewall_off/packages.x86_64"
+assert_fails "$firewall_off" 'missing live firewall package'
+assert_fails "$firewall_off" 'nftables.service is not enabled'
 
 rg_default="$tmpdir/rg-default"
 make_profile "$rg_default"
