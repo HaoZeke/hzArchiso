@@ -26,16 +26,55 @@ _hz_persist_find() {
     done
 }
 
+_hz_persist_token_open() {
+    local kind="$1" dev="$2"
+    if cryptsetup open --type luks2 --token-only --token-type "systemd-$kind" "$dev" hzpersist; then
+        echo "$kind token" >/run/hz-persist/unlocked-by
+        return 0
+    fi
+    echo ":: hz_persist: the $kind token did not unlock the volume"
+    return 1
+}
+
+# Tries the enrolled tokens whose hardware is present. A machine without it
+# goes straight to the passphrase.
+_hz_persist_token() {
+    local dev="$1" dump
+    dump="$(cryptsetup luksDump "$dev")" || return 1
+    case "$dump" in *": systemd-tpm2"*)
+        modprobe -a -q tpm_crb tpm_tis
+        if [ -n "$(ls /sys/class/tpmrm 2>/dev/null)" ]; then
+            echo ":: hz_persist: trying the TPM2 token"
+            if _hz_persist_token_open tpm2 "$dev"; then return 0; fi
+        else
+            echo ":: hz_persist: no TPM2 device for the enrolled token"
+        fi
+        ;;
+    esac
+    case "$dump" in *": systemd-fido2"*)
+        if [ -n "$(fido2-token -L 2>/dev/null)" ]; then
+            echo ":: hz_persist: trying the FIDO2 token; touch it when it blinks"
+            if _hz_persist_token_open fido2 "$dev"; then return 0; fi
+        else
+            echo ":: hz_persist: the enrolled FIDO2 token is not plugged in"
+        fi
+        ;;
+    esac
+    return 1
+}
+
 _hz_persist_unlock() {
     local dev="$1" pass try
     echo ""
     echo "Companion volume: $dev"
+    if _hz_persist_token "$dev"; then return 0; fi
     for try in 1 2 3; do
         printf 'Passphrase (empty for a stateless session): '
         IFS= read -r -s pass || pass=""
         echo ""
         [ -n "$pass" ] || return 1
-        if printf '%s' "$pass" | cryptsetup open --type luks2 --key-file=- "$dev" hzpersist; then
+        if printf '%s' "$pass" | cryptsetup open --type luks2 --disable-external-tokens --key-file=- "$dev" hzpersist; then
+            echo passphrase >/run/hz-persist/unlocked-by
             return 0
         fi
         echo "Attempt $try of 3 failed."

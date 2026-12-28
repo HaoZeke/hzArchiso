@@ -10,6 +10,9 @@ readonly label=HZPERSIST
 readonly luks_part_type=CA7D7CCB-63ED-4C53-861C-1742536059CC
 readonly min_bytes=$((512 * 1024 * 1024))
 readonly min_passphrase=8
+# Boot loader and kernel (4), Secure Boot state (7), command line and initramfs
+# (9). PCR 7 alone would release the key to any unsigned system on this machine.
+readonly default_pcrs=4+7+9
 
 mapper=${HZ_PERSIST_MAPPER:-hzpersist}
 run_dir=${HZ_PERSIST_RUN_DIR:-/run/hz-persist}
@@ -24,6 +27,9 @@ confirm=""
 passphrase_file=""
 reformat=0
 journal=1
+tpm2_pcrs=""
+tpm2_pin=no
+fido2_device=auto
 
 passphrase=""
 loop=""
@@ -44,8 +50,11 @@ Commands:
   vault unlock   ask for the passphrase and mount the vault at /vault
   vault lock     unmount the vault; lock the volume when nothing else uses it
   vault status   print "unlocked" or "locked"
+  enroll tpm2    let the TPM2 of this machine unlock the volume at boot
+  enroll fido2   let a FIDO2 key unlock the volume at boot
+  unenroll KIND  remove the tpm2 tokens, the fido2 tokens, or all of them
 
-Target (init needs one; open and vault unlock search for HZPERSIST without it):
+Target (init needs one; the others search for HZPERSIST without it):
   --device DEV            whole disk (repartitioned) or one existing partition
   --image FILE            loopback image
 
@@ -55,6 +64,11 @@ init options:
   --reformat              replace a volume that init already finished
   --no-journal            leave out the persistent journal subvolume
 
+enroll options:
+  --tpm2-pcrs PCRS        PCRs that must not change (default 4+7+9)
+  --tpm2-with-pin         also ask for a PIN at boot
+  --fido2-device DEV      FIDO2 key to enroll, for example /dev/hidraw3
+
 Other options:
   --root DIR              mount root for open (default /run/hz-persist/mnt)
   --passphrase-file FILE  read the passphrase from FILE, not the terminal
@@ -62,6 +76,7 @@ Other options:
 
 init destroys the data on its target. It never touches a target that is
 mounted, used as swap, stacked under another device, or holds a live ISO.
+enroll and unenroll never touch the passphrase, which always keeps working.
 USAGE
 }
 
@@ -137,6 +152,12 @@ read_passphrase() {
 # printf is a shell builtin, so the passphrase never reaches a process list.
 with_passphrase() {
     printf '%s' "$passphrase" | "$@" --key-file=-
+}
+
+# cryptsetup tries enrolled tokens even with a key file, so without the option
+# a wrong passphrase would pass wherever a TPM2 token unlocks the volume.
+open_with_passphrase() {
+    with_passphrase cryptsetup open --type luks2 --disable-external-tokens "$@"
 }
 
 # --- device discovery and safety -------------------------------------------
@@ -218,9 +239,16 @@ attach_image() {
     loop=$(losetup --find --show --partscan -- "$image")
 }
 
+labelled_volumes() {
+    local node
+    while IFS= read -r node; do
+        if [ -n "$node" ] && is_provisioned "$node"; then printf '%s\n' "$node"; fi
+    done < <(blkid -c /dev/null -t "LABEL=$label" -o device || true)
+}
+
 # Sets part to the LUKS container to open.
 locate_volume() {
-    local node found=()
+    local found=()
     if [ -n "$image" ]; then
         attach_image
         part=$(find_provisioned "$loop")
@@ -233,9 +261,7 @@ locate_volume() {
         [ -n "$part" ] || die "no companion volume on $device"
         return 0
     fi
-    while IFS= read -r node; do
-        if [ -n "$node" ] && is_provisioned "$node"; then found+=("$node"); fi
-    done < <(blkid -c /dev/null -t "LABEL=$label" -o device || true)
+    mapfile -t found < <(labelled_volumes)
     case "${#found[@]}" in
         0) die "no volume labelled $label found" ;;
         1) part=${found[0]} ;;
@@ -263,10 +289,46 @@ locate_open_volume() {
         || die "another companion volume is open ($part), not $device$image; close it first"
 }
 
+# --- tokens ----------------------------------------------------------------
+
+luks_json() {
+    cryptsetup luksDump --dump-json-metadata "$1"
+}
+
+# Prints the keyslots that no token refers to. These hold the passphrase.
+passphrase_slots() {
+    luks_json "$1" | jq -r '
+        [.tokens[].keyslots[]] as $bound
+        | .keyslots | keys[] | select(. as $slot | $bound | index($slot) | not)'
+}
+
+token_count() {
+    luks_json "$1" | jq --arg type "systemd-$2" '[.tokens[] | select(.type == $type)] | length'
+}
+
+show_tokens() {
+    local slots
+    slots=$(passphrase_slots "$1" | paste -sd ' ')
+    info "passphrase: ${slots:+keyslot }${slots:-none}"
+    luks_json "$1" | jq -r '
+        [.tokens[] | select(.type == "systemd-tpm2" or .type == "systemd-fido2")
+            | "token: \(.type | ltrimstr("systemd-")), keyslot \(.keyslots | join(" "))"
+            + if .type == "systemd-tpm2" then
+                ", PCRs \(."tpm2-pcrs" // [] | map(tostring) | join("+") | if . == "" then "none" else . end)"
+                + if ."tpm2-pin" then ", PIN" else "" end
+              elif ."fido2-clientPin-required" then ", PIN"
+              else "" end]
+        | if length == 0 then "token: none" else .[] end'
+}
+
+locate_any_volume() {
+    if [ -e "$mapped" ]; then locate_open_volume; else locate_volume; fi
+}
+
 # --- volume ----------------------------------------------------------------
 
 open_luks() {
-    with_passphrase cryptsetup open --type luks2 "$part" "$mapper" \
+    open_with_passphrase "$part" "$mapper" \
         || die "could not unlock $part"
     opened_here=1
     if [ -n "$loop" ]; then
@@ -326,7 +388,7 @@ format_volume() {
     with_passphrase cryptsetup luksFormat --batch-mode --type luks2 \
         --cipher aes-xts-plain64 --key-size 512 --hash sha256 \
         --pbkdf argon2id "$part"
-    with_passphrase cryptsetup open --type luks2 "$part" "$mapper"
+    open_with_passphrase "$part" "$mapper"
     opened_here=1
     mkfs.btrfs -q -L hzpersist "$mapped"
     mount_top
@@ -462,7 +524,7 @@ cmd_vault_unlock() {
     if [ -e "$mapped" ]; then
         locate_open_volume
         read_passphrase
-        with_passphrase cryptsetup open --type luks2 --test-passphrase "$part" \
+        open_with_passphrase --test-passphrase "$part" \
             || die "wrong passphrase; the vault stays locked"
     else
         locate_volume
@@ -497,9 +559,84 @@ cmd_vault_status() {
     if vault_is_mounted; then info unlocked; else info locked; fi
 }
 
+# systemd-cryptenroll writes the new keyslot before it removes an old one, and
+# gets the passphrase through a pipe.
+enroll_token() {
+    local kind=$1
+    shift
+    locate_any_volume
+    read_passphrase
+    open_with_passphrase --test-passphrase "$part" \
+        || die "wrong passphrase; nothing was enrolled"
+    systemd-cryptenroll --unlock-key-file=<(printf '%s' "$passphrase") "$@" "$part" \
+        || die "$kind enrollment failed; the passphrase still unlocks the volume"
+    open_with_passphrase --test-passphrase "$part" \
+        || die "the passphrase no longer unlocks $part; restore its LUKS2 header"
+    info "enrolled $kind on $part; the passphrase keeps working"
+    show_tokens "$part"
+}
+
+cmd_enroll_tpm2() {
+    need systemd-cryptenroll jq
+    compgen -G '/dev/tpmrm*' >/dev/null \
+        || die "no TPM2 device found; enable the TPM in the firmware setup. Nothing was enrolled"
+    if [ -z "$tpm2_pcrs" ]; then
+        # PCR 9 covers the command line, which differs between the boot entries.
+        session_is_persistent \
+            || die "the default PCRs match only the boot entry that is running; boot the persistent entry first, or pass --tpm2-pcrs"
+        [ -d /sys/firmware/efi ] \
+            || info "note: BIOS boot does not measure the kernel or the initramfs; use --tpm2-with-pin"
+        tpm2_pcrs=$default_pcrs
+    fi
+    # A machine has one TPM2, so a new enrollment replaces the old one.
+    enroll_token tpm2 --tpm2-device=auto --tpm2-pcrs="$tpm2_pcrs" \
+        --tpm2-with-pin="$tpm2_pin" --wipe-slot=tpm2
+}
+
+cmd_enroll_fido2() {
+    need systemd-cryptenroll fido2-token jq
+    if [ "$fido2_device" = auto ]; then
+        [ -n "$(fido2-token -L)" ] \
+            || die "no FIDO2 token found; plug one in and run this again. Nothing was enrolled"
+    else
+        [ -c "$fido2_device" ] || die "no FIDO2 token at $fido2_device. Nothing was enrolled"
+    fi
+    enroll_token fido2 --fido2-device="$fido2_device"
+}
+
+unenroll() {
+    local kind total=0 count wipe=()
+    need systemd-cryptenroll jq
+    locate_any_volume
+    [ -n "$(passphrase_slots "$part")" ] \
+        || die "refusing: $part has no passphrase keyslot, so its tokens are the only way in"
+    for kind in "$@"; do
+        count=$(token_count "$part" "$kind")
+        [ "$count" -eq 0 ] || wipe+=("$kind")
+        total=$((total + count))
+    done
+    if [ "$total" -eq 0 ]; then
+        info "nothing to remove on $part"
+        return 0
+    fi
+    systemd-cryptenroll --wipe-slot="$(IFS=,; printf '%s' "${wipe[*]}")" "$part" \
+        || die "could not remove the tokens"
+    show_tokens "$part"
+}
+
+cmd_unenroll_tpm2() { unenroll tpm2; }
+cmd_unenroll_fido2() { unenroll fido2; }
+cmd_unenroll_all() { unenroll tpm2 fido2; }
+
+cmd_unenroll_passphrase() {
+    die "refusing to remove the passphrase: it is the recovery key for the volume"
+}
+
 cmd_status() {
+    local volumes=()
     if session_is_persistent; then
         info "session: persistent"
+        [ ! -s "$run_dir/unlocked-by" ] || info "unlocked by: $(<"$run_dir/unlocked-by")"
     elif [ -s "$run_dir/fallback" ]; then
         info "session: stateless ($(<"$run_dir/fallback"))"
     else
@@ -511,6 +648,16 @@ cmd_status() {
     else
         info "volume: closed"
     fi
+    if [ -n "$device$image" ] || [ -e "$mapped" ]; then
+        locate_any_volume
+        volumes=("$part")
+    else
+        mapfile -t volumes < <(labelled_volumes)
+    fi
+    for part in "${volumes[@]}"; do
+        [ "${#volumes[@]}" -eq 1 ] || info "on $part:"
+        show_tokens "$part"
+    done
     info "vault: $(cmd_vault_status)"
 }
 
@@ -537,14 +684,17 @@ cmd_boot_prepare() {
 
 command=${1:-}
 [ "$#" -eq 0 ] || shift
-if [ "$command" = vault ]; then
-    command="vault-${1:-}"
-    [ "$#" -eq 0 ] || shift
-fi
+case "$command" in
+    vault | enroll | unenroll)
+        command="$command-${1:-}"
+        [ "$#" -eq 0 ] || shift
+        ;;
+esac
 
 while [ "$#" -gt 0 ]; do
     case "$1" in
-        --device | --image | --size | --root | --confirm | --passphrase-file)
+        --device | --image | --size | --root | --confirm | --passphrase-file \
+            | --tpm2-pcrs | --fido2-device)
             [ -n "${2:-}" ] || die "$1 needs a value"
             case "$1" in
                 --device) device=$2 ;;
@@ -553,11 +703,14 @@ while [ "$#" -gt 0 ]; do
                 --root) root_dir=$2 ;;
                 --confirm) confirm=$2 ;;
                 --passphrase-file) passphrase_file=$2 ;;
+                --tpm2-pcrs) tpm2_pcrs=$2 ;;
+                --fido2-device) fido2_device=$2 ;;
             esac
             shift 2
             ;;
         --reformat) reformat=1; shift ;;
         --no-journal) journal=0; shift ;;
+        --tpm2-with-pin) tpm2_pin=yes; shift ;;
         -h | --help) usage; exit 0 ;;
         *) die "unknown option: $1" ;;
     esac
@@ -566,6 +719,8 @@ done
 
 case "$command" in
     init | open | close | status | vault-unlock | vault-lock | vault-status | boot-prepare) ;;
+    enroll-tpm2 | enroll-fido2) ;;
+    unenroll-tpm2 | unenroll-fido2 | unenroll-all | unenroll-passphrase) ;;
     -h | --help | help) usage; exit 0 ;;
     *) usage >&2; exit 2 ;;
 esac

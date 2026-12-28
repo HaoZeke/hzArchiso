@@ -109,6 +109,24 @@ ENTRIES
     pass "boot entries (systemd-boot, syslinux, GRUB)"
 }
 
+check_cli() {
+    local kind opens
+    for kind in tpm2 fido2; do
+        grep -q "enroll $kind" <<<"$("$ctl" --help)" || fail "help lacks enroll $kind"
+    done
+    expect_fail '^usage:' "$ctl" enroll
+    expect_fail '^usage:' "$ctl" enroll pkcs11
+    expect_fail '^usage:' "$ctl" unenroll everything
+    expect_fail 'needs a value' "$ctl" enroll tpm2 --tpm2-pcrs ''
+    expect_fail 'needs a value' "$ctl" enroll fido2 --fido2-device
+    # Each open with a passphrase must keep cryptsetup away from the tokens.
+    opens=$(grep -h 'cryptsetup open' "$ctl" "$hook")
+    if grep -vqE -- '--(disable-external-tokens|token-only)' <<<"$opens"; then
+        fail "a passphrase check can be answered by a token"
+    fi
+    pass "command line: enroll and unenroll arguments, passphrase checks ignore tokens"
+}
+
 check_wiring() {
     local conf pkg
     for conf in "$profile/airootfs/etc/mkinitcpio.conf" "$profile/mkinitcpio.conf"; do
@@ -117,8 +135,12 @@ check_wiring() {
     done
     grep -qx 'Storage=volatile' "$profile/airootfs/etc/systemd/journald.conf.d/volatile-storage.conf" \
         || fail "the image journal is no longer volatile"
-    for pkg in cryptsetup btrfs-progs jq; do
+    for pkg in cryptsetup btrfs-progs jq libfido2 tpm2-tss tpm2-tools; do
         grep -qx "$pkg" "$profile/packages.x86_64" || fail "missing live package: $pkg"
+    done
+    for pkg in libcryptsetup-token-systemd-tpm2.so libcryptsetup-token-systemd-fido2.so \
+        fido2-token fido2.so.1 tss2-esys.so.0 tss2-mu.so.0 tss2-rc.so.0 tss2-tcti-device.so.0; do
+        grep -qF "$pkg" "$install_hook" || fail "the initramfs lacks $pkg"
     done
     "$repo_root/scripts/hzarchiso-profile-check" "$profile" >/dev/null \
         || fail "hzarchiso-profile-check failed"
@@ -129,8 +151,10 @@ check_wiring() {
 run_hook_case() {
     local dir=$tmpdir/hook
     rm -rf "$dir"
-    mkdir -p "$dir/bin" "$dir/run"
-    sed -e "s|/run/|$dir/run/|g" -e "s|/dev/kmsg|$dir/kmsg|g" "$hook" >"$dir/hook"
+    mkdir -p "$dir/bin" "$dir/run" "$dir/tpmrm"
+    case " ${FAKE_PRESENT:-} " in *" tpm2 "*) : >"$dir/tpmrm/tpmrm0" ;; esac
+    sed -e "s|/run/|$dir/run/|g" -e "s|/dev/kmsg|$dir/kmsg|g" \
+        -e "s|/sys/class/tpmrm|$dir/tpmrm|g" "$hook" >"$dir/hook"
     cat >"$dir/bin/blkid" <<'STUB'
 #!/bin/sh
 [ -z "$FAKE_DEVICES" ] || printf '%s\n' $FAKE_DEVICES
@@ -145,9 +169,21 @@ STUB
     cat >"$dir/bin/cryptsetup" <<'STUB'
 #!/bin/sh
 echo "$1" >>"$FAKE_LOG"
-case "$1" in
-    open) [ "$(cat)" = "right passphrase" ] ;;
+case "$*" in
+    luksDump*) for kind in $FAKE_TOKENS; do echo "  0: systemd-$kind"; done ;;
+    open*--token-only*)
+        for kind in $FAKE_WORKING; do
+            case "$*" in *"--token-type systemd-$kind "*) exit 0 ;; esac
+        done
+        echo token-failed >>"$FAKE_LOG"
+        exit 1
+        ;;
+    open*) echo prompt >>"$FAKE_LOG"; [ "$(cat)" = "right passphrase" ] ;;
 esac
+STUB
+    cat >"$dir/bin/fido2-token" <<'STUB'
+#!/bin/sh
+case " $FAKE_PRESENT " in *" fido2 "*) echo "/dev/hidraw0: test key" ;; esac
 STUB
     cat >"$dir/bin/mount" <<'STUB'
 #!/bin/sh
@@ -174,7 +210,9 @@ echo "$cow_device|$cow_flags|$cow_persistent"
 DRIVER
     # bash stands in for busybox ash, which also supports read -s.
     env FAKE_DIR="$dir" FAKE_LOG="$dir/log" FAKE_PARAM="$1" FAKE_COW="$2" \
-        FAKE_DEVICES="$3" FAKE_SUBVOLS="$4" FAKE_LATE="${FAKE_LATE:-}" PATH="$dir/bin:$PATH" \
+        FAKE_DEVICES="$3" FAKE_SUBVOLS="$4" FAKE_LATE="${FAKE_LATE:-}" \
+        FAKE_TOKENS="${FAKE_TOKENS:-}" FAKE_PRESENT="${FAKE_PRESENT:-}" \
+        FAKE_WORKING="${FAKE_WORKING:-}" PATH="$dir/bin:$PATH" \
         bash --posix "$dir/driver" <<<"$5"
 }
 
@@ -210,6 +248,34 @@ check_hook() {
     pass "initramfs hook: inactive, unlock, retry, late second volume, stateless fallbacks"
 }
 
+# token_case TOKENS PRESENT WORKING EXPECTED: EXPECTED unlocks the volume. The
+# passphrase is on stdin each time and must be read only when no token works.
+token_case() {
+    local out prompts=0 run=$tmpdir/hook/run log=$tmpdir/hook/log
+    out=$(FAKE_TOKENS=$1 FAKE_PRESENT=$2 FAKE_WORKING=$3 \
+        run_hook_case 1 P /dev/x1 '@cow @home @vault' "right passphrase")
+    [ "$out" = '/dev/mapper/hzpersist|subvol=@cow,noatime|P' ] || fail "tokens '$1' ($2; $3): $out"
+    grep -q "^$4" "$run/hz-persist/unlocked-by" || fail "tokens '$1' ($2; $3): not unlocked by $4"
+    [ "$4" != passphrase ] || prompts=1
+    [ "$(grep -cx prompt "$log")" -eq "$prompts" ] || fail "tokens '$1' ($2; $3): wrong number of prompts"
+}
+
+check_hook_tokens() {
+    token_case tpm2 tpm2 tpm2 tpm2
+    token_case fido2 fido2 fido2 fido2
+    token_case "tpm2 fido2" "tpm2 fido2" "tpm2 fido2" tpm2
+    token_case "tpm2 fido2" "tpm2 fido2" fido2 fido2
+    token_case "tpm2 fido2" fido2 "tpm2 fido2" fido2
+    token_case tpm2 tpm2 "" passphrase
+    token_case fido2 fido2 "" passphrase
+    token_case "tpm2 fido2" "" "tpm2 fido2" passphrase
+    ! grep -qx token-failed "$tmpdir/hook/log" || fail "hook tries a token without its hardware"
+    token_case "" "tpm2 fido2" "tpm2 fido2" passphrase
+    FAKE_TOKENS=tpm2 FAKE_PRESENT=tpm2 \
+        assert_fallback "not unlocked" /dev/x1 '@cow @home @vault' ""
+    pass "initramfs hook: TPM2, then FIDO2, then passphrase, then stateless"
+}
+
 assert_fallback() {
     local out reason=$1
     shift
@@ -237,6 +303,120 @@ check_generator() {
     pass "mount generator: silent when stateless, home, vault and journal otherwise"
 }
 
+stop_tpm() {
+    if [ -s "$tmpdir/swtpm.pid" ]; then kill "$(<"$tmpdir/swtpm.pid")" 2>/dev/null || true; fi
+    rm -f "$tmpdir/swtpm.pid"
+}
+
+# Runs the real hook on the test image: hook_live INPUT prints its messages.
+hook_live() {
+    local dir=$tmpdir/hook-live loop
+    rm -rf "$dir"
+    mkdir -p "$dir/bin" "$dir/run"
+    loop=$(losetup --find --show --partscan "$image")
+    udevadm settle 2>/dev/null || sleep 1
+    sed -e "s|/run/|$dir/run/|g" -e "s|/dev/kmsg|$dir/kmsg|g" \
+        -e "s|hzpersist|$HZ_PERSIST_MAPPER|g" "$hook" >"$dir/hook"
+    printf '#!/bin/sh\necho %sp1\n' "$loop" >"$dir/bin/blkid"
+    chmod +x "$dir/bin/blkid"
+    cat >"$dir/driver" <<'DRIVER'
+getarg() { case "$1" in hz_persist) echo 1 ;; rootdelay) echo 0 ;; esac; }
+. "$DIR/hook"
+run_hook
+echo "cow_device=$cow_device"
+DRIVER
+    DIR=$dir PATH="$dir/bin:$PATH" bash --posix "$dir/driver" <<<"$1" 2>&1
+    if [ -e "$mapped" ]; then cryptsetup close "$HZ_PERSIST_MAPPER"; fi
+    losetup -d "$loop"
+}
+
+# expect_unlock_by WHAT INPUT: the hook must unlock the volume with WHAT.
+expect_unlock_by() {
+    local out
+    out=$(hook_live "$2")
+    grep -qx "cow_device=$mapped" <<<"$out" || fail "hook did not unlock the volume: $out"
+    grep -q "^$1" "$tmpdir/hook-live/run/hz-persist/unlocked-by" || fail "not unlocked by $1: $out"
+}
+
+check_live_tokens() {
+    local out tpm loop on_image=(--image "$image" --passphrase-file "$key")
+
+    if [ -z "$(fido2-token -L)" ]; then
+        expect_fail 'no FIDO2 token found' "$ctl" enroll fido2 "${on_image[@]}"
+    fi
+    expect_fail 'no FIDO2 token at' "$ctl" enroll fido2 --fido2-device /dev/hidraw-none "${on_image[@]}"
+    expect_fail 'refusing to remove the passphrase' "$ctl" unenroll passphrase --image "$image"
+    grep -q 'nothing to remove' <<<"$("$ctl" unenroll all --image "$image")" || fail "unenroll without tokens"
+    out=$("$ctl" status --image "$image")
+    grep -qx 'passphrase: keyslot 0' <<<"$out" || fail "status shows no passphrase keyslot: $out"
+    grep -qx 'token: none' <<<"$out" || fail "a refused enrollment left a token: $out"
+    assert_released "token commands"
+    pass "live: FIDO2 enrollment without a token fails closed, passphrase keyslot stays"
+
+    if compgen -G '/dev/tpmrm*' >/dev/null; then
+        printf 'skip: software TPM2 tests; this machine has a TPM2\n'
+        return 0
+    fi
+    expect_fail 'no TPM2 device' "$ctl" enroll tpm2 --tpm2-pcrs 7 "${on_image[@]}"
+    if ! command -v swtpm >/dev/null || ! modprobe tpm_vtpm_proxy 2>/dev/null; then
+        printf 'skip: software TPM2 tests; they need swtpm and tpm_vtpm_proxy\n'
+        return 0
+    fi
+    mkdir "$tmpdir/tpm"
+    swtpm chardev --tpm2 --vtpm-proxy --tpmstate "dir=$tmpdir/tpm" \
+        --flags not-need-init --daemon --pid "file=$tmpdir/swtpm.pid" >/dev/null
+    for _ in {1..50}; do
+        if compgen -G '/dev/tpmrm*' >/dev/null; then break; fi
+        sleep 0.2
+    done
+    tpm=$(compgen -G '/dev/tpmrm*') || fail "swtpm started without a device"
+
+    expect_fail 'match only the boot entry' "$ctl" enroll tpm2 "${on_image[@]}"
+    expect_fail 'wrong passphrase' "$ctl" enroll tpm2 --tpm2-pcrs 7 --image "$image" --passphrase-file "$bad"
+    "$ctl" enroll tpm2 --tpm2-pcrs 7 "${on_image[@]}" >/dev/null 2>&1 || fail "TPM2 enrollment"
+    "$ctl" enroll tpm2 --tpm2-pcrs 7 "${on_image[@]}" >/dev/null 2>&1 || fail "repeated TPM2 enrollment"
+    out=$("$ctl" status --image "$image")
+    [ "$(grep -c '^token: tpm2, keyslot [0-9]*, PCRs 7$' <<<"$out")" -eq 1 ] || fail "wrong tokens: $out"
+    grep -qx 'passphrase: keyslot 0' <<<"$out" || fail "enrollment touched the passphrase: $out"
+    expect_unlock_by tpm2 ""
+    pass "live: TPM2 enrollment unlocks the volume in the hook without a passphrase"
+
+    # The TPM2 would release the key here, so only the passphrase may count.
+    expect_fail 'could not unlock' "$ctl" open --image "$image" --passphrase-file "$bad"
+    "$ctl" open --image "$image" --root "$mnt" --passphrase-file "$key" >/dev/null
+    expect_fail 'wrong passphrase' "$ctl" vault unlock --passphrase-file "$bad"
+    "$ctl" close >/dev/null
+    pass "live: a wrong passphrase stays wrong with a TPM2 token enrolled"
+
+    TPM2TOOLS_TCTI=device:$tpm tpm2_pcrextend "7:sha256=$(printf 'changed' | sha256sum | cut -d' ' -f1)"
+    expect_unlock_by passphrase "$(<"$key")"
+    grep -qx 'cow_device=' <<<"$(hook_live "")" || fail "no stateless session without token and passphrase"
+    stop_tpm
+    for _ in {1..50}; do
+        if ! compgen -G '/dev/tpmrm*' >/dev/null; then break; fi
+        sleep 0.2
+    done
+    expect_unlock_by passphrase "$(<"$key")"
+    pass "live: passphrase fallback after a PCR change and without the TPM2"
+
+    # A token with no passphrase beside it is the last way in and must stay.
+    loop=$(losetup --find --show --partscan "$image")
+    udevadm settle 2>/dev/null || sleep 1
+    cryptsetup luksHeaderBackup "${loop}p1" --header-backup-file "$tmpdir/header"
+    cryptsetup luksKillSlot -q "${loop}p1" 0
+    expect_fail 'only way in' "$ctl" unenroll all --device "$loop"
+    grep -q ': systemd-tpm2' <<<"$(cryptsetup luksDump "${loop}p1")" || fail "a refused unenroll removed the token"
+    cryptsetup luksHeaderRestore -q "${loop}p1" --header-backup-file "$tmpdir/header"
+    losetup -d "$loop"
+
+    "$ctl" unenroll tpm2 --image "$image" >/dev/null 2>&1 || fail "unenroll tpm2"
+    out=$("$ctl" status --image "$image")
+    grep -qx 'token: none' <<<"$out" || fail "unenroll left a token: $out"
+    grep -qx 'passphrase: keyslot 0' <<<"$out" || fail "unenroll touched the passphrase: $out"
+    expect_unlock_by passphrase "$(<"$key")"
+    pass "live: unenroll removes the token, never the last way in"
+}
+
 check_live() {
     local image=$tmpdir/companion.img key=$tmpdir/key bad=$tmpdir/bad mnt=$tmpdir/mnt
     local loop uuid mode marker="companion-plaintext-marker-$$"
@@ -246,6 +426,7 @@ check_live() {
 
     live_cleanup() {
         exec 9>&- || true
+        stop_tpm
         "$ctl" close >/dev/null 2>&1 || true
         if mountpoint -q "$tmpdir/plain"; then umount "$tmpdir/plain" || true; fi
         losetup -nO NAME,BACK-FILE | awk -v d="$tmpdir/" 'index($2, d) == 1 { print $1 }' \
@@ -372,6 +553,8 @@ check_live() {
     [ ! -e "$HZ_PERSIST_VAULT_DIR/file" ] || fail "locked vault is readable"
     pass "live: vault unlock, wrong passphrase, busy lock, lock"
 
+    check_live_tokens
+
     "$ctl" init --image "$image" --reformat --no-journal --confirm "$image" --passphrase-file "$key" >/dev/null
     "$ctl" open --image "$image" --root "$mnt" --passphrase-file "$key" >/dev/null
     [ ! -e "$mnt/home/file" ] || fail "reformat kept old files"
@@ -381,9 +564,11 @@ check_live() {
 }
 
 check_syntax
+check_cli
 check_boot_entries
 check_wiring
 check_hook
+check_hook_tokens
 check_generator
 if [ "$live" -eq 1 ]; then
     [ "$(id -u)" -eq 0 ] || fail "--live needs root"

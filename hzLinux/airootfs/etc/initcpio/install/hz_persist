@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 
 build() {
+    local lib
+
     add_module dm-crypt
     add_module btrfs
     # The image boots on any CPU, so take every implementation of the cipher.
@@ -10,6 +12,17 @@ build() {
     # cryptsetup loads this library at run time for its threads.
     add_binary /usr/lib/libgcc_s.so.1
 
+    # TPM2 and FIDO2 unlock. The token plugins of systemd load these libraries
+    # by name at run time, so dependency scanning does not find them.
+    add_checked_modules '/drivers/char/tpm/'
+    map add_module 'usbhid?' 'hid-generic?'
+    for lib in cryptsetup.so.12 fido2.so.1 tss2-esys.so.0 tss2-mu.so.0 tss2-rc.so.0 tss2-tcti-device.so.0; do
+        add_binary "/usr/lib/lib$lib"
+    done
+    map add_binary fido2-token \
+        /usr/lib/cryptsetup/libcryptsetup-token-systemd-tpm2.so \
+        /usr/lib/cryptsetup/libcryptsetup-token-systemd-fido2.so
+
     map add_udev_rule 10-dm.rules 13-dm-disk.rules 95-dm-notify.rules
 
     add_runscript
@@ -18,7 +31,8 @@ build() {
 help() {
     cat <<'HELPEOF'
 Unlocks the LUKS2 companion volume HZPERSIST and uses its @cow subvolume for
-the archiso overlay. It acts only when hz_persist=1 is on the kernel command
+the archiso overlay. An enrolled TPM2 or FIDO2 token is tried before the
+passphrase prompt. It acts only when hz_persist=1 is on the kernel command
 line, and must come after the archiso hook.
 HELPEOF
 }

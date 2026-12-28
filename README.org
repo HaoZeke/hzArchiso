@@ -239,13 +239,52 @@ hz-persist-ctl open            # stateless session: mount below /run/hz-persist/
 hz-persist-ctl close
 #+end_src
 
+** TPM2 and FIDO2 unlock
+A TPM2 or a FIDO2 key can unlock the volume at boot in place of the passphrase.
+Enrollment asks for the passphrase and adds a second keyslot. The passphrase
+keeps its own keyslot and stays the recovery key:
+
+#+begin_src bash
+hz-persist-ctl enroll tpm2                     # from the persistent session
+hz-persist-ctl enroll tpm2 --tpm2-with-pin     # also ask for a PIN at boot
+hz-persist-ctl enroll fido2                    # the FIDO2 key that is plugged in
+hz-persist-ctl enroll fido2 --fido2-device /dev/hidraw3
+hz-persist-ctl status                          # keyslots, PCRs and PIN
+hz-persist-ctl unenroll tpm2                   # or fido2, or all
+#+end_src
+
+The persistent entry tries the TPM2, then the FIDO2 key, then asks for the
+passphrase as before. It skips a token whose hardware is missing. ~unenroll~
+never removes the passphrase, and refuses when no passphrase keyslot is left.
+~open~ and ~vault unlock~ always ask for the passphrase.
+
+The TPM2 releases the key only while these PCRs keep their values:
+
+| PCR | Covers | Changes after |
+| 4 | boot loader and kernel | a new ISO, another boot path |
+| 7 | Secure Boot state | switching Secure Boot, new keys |
+| 9 | kernel command line and initramfs | a new ISO, another boot entry, edited options |
+
+- Enroll from the persistent entry, because PCR 9 differs between the entries.
+  ~enroll tpm2~ refuses the default PCRs in a stateless session.
+- After a new ISO or a firmware change the boot asks for the passphrase. Run
+  ~enroll tpm2~ again; it replaces the old TPM2 token.
+- ~--tpm2-pcrs 7~ survives a new ISO. It also releases the key to any other
+  system that boots on this machine with the same Secure Boot state.
+- Without a PIN, whoever has this machine, the stick and the volume gets a
+  running session. The live login is public, so use ~--tpm2-with-pin~ when all
+  three travel together.
+- BIOS boot does not measure the kernel or the initramfs. Use a PIN there.
+- The PIN prompt uses the US keymap, like the passphrase prompt.
+
 ** Limits
-- One passphrase protects the whole volume. In a persistent session the key
+- One volume key protects the whole volume. In a persistent session the key
   stays in memory for ~@cow~, so ~vault lock~ only unmounts the vault and root
   can mount it again. In a stateless session ~vault lock~ closes the volume.
 - The boot prompt uses the US keymap. ~init~ accepts only printable ASCII.
 - The stick with the kernel and initramfs is not encrypted or verified. Someone
-  who can change it can capture the passphrase.
+  who can change it can capture the passphrase. With a TPM2 enrolled, an
+  unexpected passphrase prompt can mean that the stick was changed.
 - The overlay is stored per ISO label (~HZLIN_YYYYMM~). A new month starts with
   a fresh system layer and keeps ~/home~ and ~/vault~. After a rebuild within
   the same month, delete ~persistent_*~ in ~@cow~, because an old overlay on a
@@ -258,16 +297,25 @@ with a reduced package set:
 
 - ~scripts/hz-persist-selftest --live~ (~make persist-check~) runs as root. It
   provisions a loopback image and checks LUKS2, argon2id, the subvolumes, files
-  after close and reopen, and vault lock and unlock.
+  after close and reopen, and vault lock and unlock. With a software TPM2 it
+  enrolls a token and runs the initramfs hook on the image: token unlock, then
+  the passphrase after a PCR change and without the TPM2.
 - Persistent entry, volume on a second USB disk: a wrong passphrase is refused.
   Files in ~/etc~, ~/home~, ~/vault~ and the journal survive a reboot.
 - Persistent entry, volume on the third partition of the live stick: all four
   subvolumes mount.
 - Persistent entry with an empty passphrase or no volume: a stateless session
   with no failed units.
+- Persistent entry with two volumes attached: a stateless session.
+- TPM2 (swtpm, UEFI, default PCRs): the next boot unlocks without a prompt. With
+  a PIN it asks for the PIN. Without the TPM2, or with another boot entry
+  command line, it asks for the passphrase.
+- FIDO2 (virtual CanoKey): the next boot unlocks with the key and its PIN. Without
+  the key it asks for the passphrase.
 - Default entry: tmpfs overlay, no companion mounts, no persistent journal.
 
-Not tested: real USB hardware and the full package set. The systemd-boot and
+Not tested: real USB hardware, a physical TPM2 or FIDO2 key, Secure Boot, TPM2
+unlock with BIOS boot, and the full package set. The systemd-boot and
 syslinux menus were rendered; the GRUB menu was only syntax-checked.
 
 * Build Steps
