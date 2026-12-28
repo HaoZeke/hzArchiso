@@ -327,6 +327,33 @@ render "$right_out" --profile rgam5terra --dmi-dir "$empty" --linux-rg-dir "$rig
 cmp -s "$terra/user_configuration.json" "$right_out/user_configuration.json" \
     || fail "a matching linux-rg package changed the Terra JSON"
 
+# The profile path is the first member, and the listing is longer than a
+# pipe buffer. An early match must still count as the selected profile.
+large_dir="$tmpdir/large-pkgs"
+large_root="$tmpdir/large-root"
+mkdir -p "$large_dir" "$large_root/usr/share/linux-rg/profiles" "$large_root/payload"
+printf '%s\n' '# rgam5terra' >"$large_root/usr/share/linux-rg/profiles/rgam5terra.config"
+large_names=()
+large_i=0
+while [ "$large_i" -lt 1000 ]; do
+    large_rel=$(printf 'payload/module-%04d-with-a-long-name-so-the-tar-listing-fills-the-pipe-buffer.txt' "$large_i")
+    printf 'x\n' >"$large_root/$large_rel"
+    large_names+=("$large_rel")
+    large_i=$((large_i + 1))
+done
+tar -C "$large_root" -czf "$large_dir/linux-rg-7.4-1-x86_64.pkg.tar.gz" \
+    usr/share/linux-rg/profiles/rgam5terra.config "${large_names[@]}"
+printf 'headers\n' >"$large_dir/linux-rg-headers-7.4-1-x86_64.pkg.tar.gz"
+large_list=$(tar -tf "$large_dir/linux-rg-7.4-1-x86_64.pkg.tar.gz")
+[ "${large_list%%$'\n'*}" = "usr/share/linux-rg/profiles/rgam5terra.config" ] \
+    || fail "large package should list the profile path first"
+[ "${#large_list}" -gt 65536 ] || fail "large package listing is too small"
+large_out="$tmpdir/large-pkg"
+render "$large_out" --profile rgam5terra --dmi-dir "$empty" --linux-rg-dir "$large_dir" \
+    --username rgoswami --timezone America/Chicago
+cmp -s "$terra/user_configuration.json" "$large_out/user_configuration.json" \
+    || fail "a linux-rg package with an early profile path was rejected"
+
 # The ThinkPad render ignores a Terra package sitting in the package directory.
 ignored="$tmpdir/ignored"
 render "$ignored" --profile rgx1gen11 --dmi-dir "$empty" --linux-rg-dir "$right_dir" \

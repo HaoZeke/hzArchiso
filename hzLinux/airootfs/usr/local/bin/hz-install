@@ -159,7 +159,8 @@ write_profile_env() {
 }
 
 package_has_kernel_profile() {
-    local pkg="$1" want="$2" listed
+    local pkg="$1" want="$2" listed line
+    local needle="usr/share/linux-rg/profiles/${want}.config"
     if command -v bsdtar >/dev/null 2>&1; then
         listed=$(bsdtar -tf "$pkg") || return 1
     elif command -v tar >/dev/null 2>&1; then
@@ -167,7 +168,15 @@ package_has_kernel_profile() {
     else
         die "missing required command: tar"
     fi
-    printf '%s\n' "$listed" | grep -F -x -q -- "usr/share/linux-rg/profiles/${want}.config"
+    # Match in the shell. Piping the listing into grep -q returns SIGPIPE
+    # under pipefail when the profile path is early in a long listing, so a
+    # package that contains the profile would be rejected.
+    while IFS= read -r line; do
+        if [ "$line" = "$needle" ]; then
+            return 0
+        fi
+    done <<< "$listed"
+    return 1
 }
 
 # rgam5terra installs linux-rg beside the stock kernels. The package is
