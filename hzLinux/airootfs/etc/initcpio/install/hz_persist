@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+
+build() {
+    add_module dm-crypt
+    add_module btrfs
+    # The image boots on any CPU, so take every implementation of the cipher.
+    add_all_modules '/crypto/'
+
+    add_binary cryptsetup
+    # cryptsetup loads this library at run time for its threads.
+    add_binary /usr/lib/libgcc_s.so.1
+
+    map add_udev_rule 10-dm.rules 13-dm-disk.rules 95-dm-notify.rules
+
+    add_runscript
+}
+
+help() {
+    cat <<'HELPEOF'
+Unlocks the LUKS2 companion volume HZPERSIST and uses its @cow subvolume for
+the archiso overlay. It acts only when hz_persist=1 is on the kernel command
+line, and must come after the archiso hook.
+HELPEOF
+}

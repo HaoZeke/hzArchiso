@@ -1,0 +1,13 @@
+[Unit]
+Description=Prepare the encrypted companion subvolumes
+DefaultDependencies=no
+ConditionPathExists=/run/hz-persist/active
+After=systemd-remount-fs.service
+Before=local-fs.target shutdown.target
+Conflicts=shutdown.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+PrivateMounts=yes
+ExecStart=/usr/local/bin/hz-persist-ctl boot-prepare

@@ -1,0 +1,114 @@
+#!/usr/bin/ash
+# shellcheck shell=dash
+# shellcheck disable=SC2034,SC3045
+# The archiso hook reads the cow variables, and busybox ash has read -s.
+#
+# Opens the companion volume before the archiso overlay is mounted, only when
+# the kernel command line has hz_persist=1. Every failure leaves the cow
+# settings of a stateless boot, so the live system always starts.
+
+_hz_persist_fail() {
+    echo ":: hz_persist: $1; continuing stateless"
+    echo "<4>hz_persist: $1; continuing stateless" >/dev/kmsg
+    echo "$1" >/run/hz-persist/fallback
+    return 1
+}
+
+# Prints each LUKS2 container that carries the label.
+_hz_persist_find() {
+    local dev seen=""
+    for dev in $(blkid -c /dev/null -t PARTLABEL=HZPERSIST -o device) \
+        $(blkid -c /dev/null -t LABEL=HZPERSIST -o device); do
+        case " $seen " in *" $dev "*) continue ;; esac
+        cryptsetup isLuks --type luks2 "$dev" || continue
+        seen="$seen $dev"
+        echo "$dev"
+    done
+}
+
+_hz_persist_unlock() {
+    local dev="$1" pass try
+    echo ""
+    echo "Companion volume: $dev"
+    for try in 1 2 3; do
+        printf 'Passphrase (empty for a stateless session): '
+        IFS= read -r -s pass || pass=""
+        echo ""
+        [ -n "$pass" ] || return 1
+        if printf '%s' "$pass" | cryptsetup open --type luks2 --key-file=- "$dev" hzpersist; then
+            return 0
+        fi
+        echo "Attempt $try of 3 failed."
+    done
+    return 1
+}
+
+# archiso drops to a shell when the cow mount fails, so prove first that the
+# file system is complete and writable.
+_hz_persist_probe() {
+    local top=/run/hz-persist/probe rc=1
+    mkdir -p "$top"
+    if mount -t btrfs -o subvolid=5,noatime /dev/mapper/hzpersist "$top"; then
+        if [ -d "$top/@cow" ] && [ -d "$top/@home" ] && [ -d "$top/@vault" ] \
+            && mkdir -p "$top/@cow/.probe" && rmdir "$top/@cow/.probe"; then
+            rc=0
+            if [ -d "$top/@journal" ]; then : >/run/hz-persist/journal; fi
+        fi
+        umount "$top"
+    fi
+    rmdir "$top"
+    return "$rc"
+}
+
+_hz_persist_open() {
+    local wait found
+    modprobe -a -q dm-crypt btrfs
+    wait="$(getarg rootdelay 15)"
+    echo ":: hz_persist: looking for the HZPERSIST volume"
+    while :; do
+        found="$(_hz_persist_find 2>/dev/null)"
+        if [ -n "$found" ] || [ "$wait" -le 0 ]; then break; fi
+        wait=$((wait - 1))
+        sleep 1
+    done
+    # shellcheck disable=SC2086
+    set -- $found
+    case "$#" in
+        0) _hz_persist_fail "no HZPERSIST volume found"; return 1 ;;
+        1) ;;
+        *) _hz_persist_fail "several HZPERSIST volumes found"; return 1 ;;
+    esac
+    _hz_persist_unlock "$1" || { _hz_persist_fail "volume not unlocked"; return 1; }
+    if ! _hz_persist_probe; then
+        cryptsetup close hzpersist
+        _hz_persist_fail "volume is incomplete or not writable"
+        return 1
+    fi
+}
+
+run_hook() {
+    [ "$(getarg hz_persist)" = 1 ] || return 0
+
+    mkdir -p /run/hz-persist
+    # These variables belong to the archiso hook, which runs earlier.
+    if _hz_persist_open; then
+        cow_device=/dev/mapper/hzpersist
+        cow_flags=subvol=@cow,noatime
+        cow_persistent=P
+        : >/run/hz-persist/active
+        if [ -e /run/hz-persist/journal ]; then
+            # /run survives switch_root. The name sorts after the volatile
+            # drop-in of the image.
+            mkdir -p /run/systemd/journald.conf.d
+            printf '[Journal]\nStorage=persistent\nSystemMaxUse=256M\n' \
+                >/run/systemd/journald.conf.d/zz-hz-persist.conf
+        fi
+        echo ":: hz_persist: companion volume unlocked"
+    else
+        cow_device=""
+        cow_flags=defaults
+        cow_persistent=N
+    fi
+}
+
+# vim: set ft=sh:

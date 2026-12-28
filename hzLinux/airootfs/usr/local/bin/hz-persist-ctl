@@ -1,0 +1,543 @@
+#!/usr/bin/env bash
+# Provision and manage the LUKS2 companion persistence volume.
+#
+# One LUKS2 container holds one Btrfs file system with the subvolumes @cow
+# (live overlay), @home, @vault and optionally @journal. The initramfs hook
+# hz_persist opens the same container on the persistent boot entry.
+set -euo pipefail
+
+readonly label=HZPERSIST
+readonly luks_part_type=CA7D7CCB-63ED-4C53-861C-1742536059CC
+readonly min_bytes=$((512 * 1024 * 1024))
+readonly min_passphrase=8
+
+mapper=${HZ_PERSIST_MAPPER:-hzpersist}
+run_dir=${HZ_PERSIST_RUN_DIR:-/run/hz-persist}
+vault_dir=${HZ_PERSIST_VAULT_DIR:-/vault}
+mapped=/dev/mapper/$mapper
+
+device=""
+image=""
+size=""
+root_dir=""
+confirm=""
+passphrase_file=""
+reformat=0
+journal=1
+
+passphrase=""
+loop=""
+part=""
+top=""
+created_image=""
+opened_here=0
+
+usage() {
+    cat <<'USAGE'
+usage: hz-persist-ctl COMMAND [options]
+
+Commands:
+  init           create the encrypted volume on a disk, partition or image
+  open           unlock it and mount cow, home and vault below --root
+  close          unmount everything and lock the volume
+  status         show the volume, the session mode and the mounts
+  vault unlock   ask for the passphrase and mount the vault at /vault
+  vault lock     unmount the vault; lock the volume when nothing else uses it
+  vault status   print "unlocked" or "locked"
+
+Target (init needs one; open and vault unlock search for HZPERSIST without it):
+  --device DEV            whole disk (repartitioned) or one existing partition
+  --image FILE            loopback image
+
+init options:
+  --size SIZE             size of a new image, for example 8G
+  --confirm PATH          must repeat the target path; asked for when omitted
+  --reformat              replace a volume that init already finished
+  --no-journal            leave out the persistent journal subvolume
+
+Other options:
+  --root DIR              mount root for open (default /run/hz-persist/mnt)
+  --passphrase-file FILE  read the passphrase from FILE, not the terminal
+  -h, --help              show this help
+
+init destroys the data on its target. It never touches a target that is
+mounted, used as swap, stacked under another device, or holds a live ISO.
+USAGE
+}
+
+die() {
+    printf 'hz-persist-ctl: %s\n' "$*" >&2
+    exit 1
+}
+
+info() {
+    printf '%s\n' "$*"
+}
+
+need() {
+    local cmd
+    for cmd in "$@"; do
+        command -v "$cmd" >/dev/null 2>&1 || die "missing required command: $cmd"
+    done
+}
+
+# Runs on every exit, so that a failed step leaves no mapping, mount or loop.
+cleanup() {
+    local rc=$?
+    trap - EXIT
+    if [ -n "$top" ]; then
+        if mountpoint -q "$top"; then umount "$top" || true; fi
+        rmdir "$top" 2>/dev/null || true
+    fi
+    if [ "$rc" -ne 0 ] && [ "$opened_here" -eq 1 ]; then
+        unmount_all || true
+        cryptsetup close "$mapper" || true
+    fi
+    if [ -n "$loop" ]; then losetup -d "$loop" 2>/dev/null || true; fi
+    if [ "$rc" -ne 0 ] && [ -n "$created_image" ]; then rm -f -- "$created_image"; fi
+    exit "$rc"
+}
+
+session_is_persistent() {
+    [ -e "$run_dir/active" ]
+}
+
+# --- passphrase ------------------------------------------------------------
+
+read_passphrase() {
+    local again
+    if [ -n "$passphrase_file" ]; then
+        [ -r "$passphrase_file" ] || die "passphrase file is not readable: $passphrase_file"
+        # Command substitution drops the trailing newline, which nobody can
+        # type at the boot prompt.
+        passphrase=$(<"$passphrase_file")
+    else
+        [ -t 0 ] || die "no terminal for the passphrase; use --passphrase-file"
+        IFS= read -rs -p 'Companion passphrase: ' passphrase
+        printf '\n' >&2
+        if [ "${1:-}" = new ]; then
+            IFS= read -rs -p 'Repeat passphrase: ' again
+            printf '\n' >&2
+            [ "$passphrase" = "$again" ] || die "passphrases do not match"
+        fi
+    fi
+    [ -n "$passphrase" ] || die "empty passphrase"
+    if [ "${1:-}" = new ]; then
+        [ "${#passphrase}" -ge "$min_passphrase" ] \
+            || die "passphrase needs at least $min_passphrase characters"
+        # The boot prompt runs before any keymap is loaded.
+        if LC_ALL=C grep -q '[^ -~]' <<<"$passphrase"; then
+            die "passphrase must be printable ASCII to be typeable at boot"
+        fi
+    fi
+}
+
+# printf is a shell builtin, so the passphrase never reaches a process list.
+with_passphrase() {
+    printf '%s' "$passphrase" | "$@" --key-file=-
+}
+
+# --- device discovery and safety -------------------------------------------
+
+tag_value() {
+    blkid -c /dev/null -s "$1" -o value "$2" 2>/dev/null || true
+}
+
+nodes_of() {
+    lsblk -nrpo NAME "$1"
+}
+
+is_provisioned() {
+    [ "$(tag_value TYPE "$1")" = crypto_LUKS ] && [ "$(tag_value LABEL "$1")" = "$label" ]
+}
+
+find_provisioned() {
+    local node
+    while IFS= read -r node; do
+        if is_provisioned "$node"; then
+            printf '%s\n' "$node"
+            return 0
+        fi
+    done < <(nodes_of "$1")
+}
+
+first_partition() {
+    local found try
+    for try in {1..50}; do
+        found=$(lsblk -nrpo NAME,TYPE "$1" | awk '$2 == "part" { print $1; exit }')
+        if [ -n "$found" ] && [ -b "$found" ]; then
+            printf '%s\n' "$found"
+            return 0
+        fi
+        sleep 0.1
+    done
+    die "no partition appeared on $1 after $try checks"
+}
+
+assert_unused() {
+    local node type name entry
+    while read -r node type; do
+        name=${node##*/}
+        case "$type" in
+            disk | part | loop) ;;
+            *) die "refusing $1: $node ($type) is stacked on it" ;;
+        esac
+        if [ -n "$(lsblk -dnro MOUNTPOINTS "$node" | tr -d '[:space:]')" ]; then
+            die "refusing $1: $node is mounted or used as swap"
+        fi
+        # lsblk shows a mount only on one member of a multi-device Btrfs.
+        for entry in "/sys/class/block/$name/holders"/* /sys/fs/btrfs/*/devices/"$name"; do
+            [ ! -e "$entry" ] || die "refusing $1: $node is in use by the kernel"
+        done
+        # copytoram unmounts the stick, so a mount check cannot protect it.
+        if [ "$(tag_value TYPE "$node")" = iso9660 ]; then
+            die "refusing $1: $node holds a live ISO; pass a partition in its free space"
+        fi
+    done < <(lsblk -nrpo NAME,TYPE "$1")
+}
+
+confirm_target() {
+    local target=$1 answer=$confirm
+    if [ -z "$answer" ]; then
+        [ -t 0 ] || die "no terminal to confirm on; pass --confirm $target"
+        lsblk -po NAME,SIZE,TYPE,FSTYPE,LABEL,PARTLABEL,MODEL "${2:-$target}" >&2 || true
+        printf 'This destroys all data on %s.\n' "$target" >&2
+        read -r -p 'Type the target path to continue: ' answer
+    fi
+    [ "$answer" = "$target" ] || die "confirmation does not match $target; nothing changed"
+}
+
+attach_image() {
+    if [ ! -f "$image" ] || [ -L "$image" ]; then die "not a regular image file: $image"; fi
+    [ -z "$(losetup -j "$image")" ] || die "image is already attached: $image"
+    loop=$(losetup --find --show --partscan -- "$image")
+}
+
+# Sets part to the LUKS container to open.
+locate_volume() {
+    local node found=()
+    if [ -n "$image" ]; then
+        attach_image
+        part=$(find_provisioned "$loop")
+        [ -n "$part" ] || part=$(first_partition "$loop")
+        return 0
+    fi
+    if [ -n "$device" ]; then
+        [ -b "$device" ] || die "not a block device: $device"
+        part=$(find_provisioned "$device")
+        [ -n "$part" ] || die "no companion volume on $device"
+        return 0
+    fi
+    while IFS= read -r node; do
+        if [ -n "$node" ] && is_provisioned "$node"; then found+=("$node"); fi
+    done < <(blkid -c /dev/null -t "LABEL=$label" -o device || true)
+    case "${#found[@]}" in
+        0) die "no volume labelled $label found" ;;
+        1) part=${found[0]} ;;
+        *) die "several volumes labelled $label: ${found[*]}; pass --device" ;;
+    esac
+}
+
+# --- volume ----------------------------------------------------------------
+
+open_luks() {
+    with_passphrase cryptsetup open --type luks2 "$part" "$mapper" \
+        || die "could not unlock $part"
+    opened_here=1
+    if [ -n "$loop" ]; then
+        # Detaching a busy loop device defers the detach until the last user
+        # is gone, so closing the volume later also releases the image.
+        losetup -d "$loop"
+        loop=""
+    fi
+}
+
+mount_top() {
+    # Not in /tmp: at boot, tmp.mount can cover it while this is mounted.
+    top=$(mktemp -d -p /run hz-persist-top.XXXXXX)
+    mount -t btrfs -o subvolid=5,noatime "$mapped" "$top"
+}
+
+umount_top() {
+    umount "$top"
+    rmdir "$top"
+    top=""
+}
+
+# Runs against the top-level mount inside a 0700 directory, so a vault with
+# loose permissions is never reachable, not even between mount and chmod.
+enforce_modes() {
+    local sub
+    for sub in @cow @home @vault; do
+        [ -d "$top/$sub" ] || die "volume has no $sub subvolume"
+    done
+    chmod 0700 "$top/@cow" "$top/@vault"
+    chmod 0755 "$top/@home"
+}
+
+mount_subvolume() {
+    mkdir -p "$2"
+    mount -t btrfs -o "subvol=$1,noatime,nodev,nosuid" "$mapped" "$2"
+}
+
+unmount_all() {
+    local targets=() i
+    mapfile -t targets < <(findmnt -nro TARGET -S "$mapped")
+    for ((i = ${#targets[@]} - 1; i >= 0; i--)); do
+        umount "$(printf '%b' "${targets[i]}")" || return 1
+    done
+}
+
+vault_is_mounted() {
+    [ "$(findmnt -nro SOURCE -M "$vault_dir" 2>/dev/null)" = "${mapped}[/@vault]" ]
+}
+
+format_volume() {
+    local sub subs=(@cow @home @vault)
+    [ "$journal" -eq 0 ] || subs+=(@journal)
+
+    with_passphrase cryptsetup luksFormat --batch-mode --type luks2 \
+        --cipher aes-xts-plain64 --key-size 512 --hash sha256 \
+        --pbkdf argon2id "$part"
+    with_passphrase cryptsetup open --type luks2 "$part" "$mapper"
+    opened_here=1
+    mkfs.btrfs -q -L hzpersist "$mapped"
+    mount_top
+    for sub in "${subs[@]}"; do
+        btrfs subvolume create "$top/$sub" >/dev/null
+    done
+    enforce_modes
+    umount_top
+    cryptsetup close "$mapper"
+    opened_here=0
+}
+
+# --- commands --------------------------------------------------------------
+
+cmd_init() {
+    local disk target type node bytes nodes=() parent done_part i
+
+    [ -n "$device$image" ] || die "init needs --device or --image"
+    need cryptsetup mkfs.btrfs btrfs sfdisk wipefs lsblk blkid losetup blockdev numfmt
+    [ ! -e "$mapped" ] || die "a companion volume is open; close it first"
+
+    if [ -n "$image" ]; then
+        target=$image
+        if [ ! -e "$image" ] && [ ! -L "$image" ]; then
+            [ -n "$size" ] || die "a new image needs --size"
+            bytes=$(numfmt --from=iec -- "$size") || die "invalid size: $size"
+            [ "$bytes" -ge "$min_bytes" ] || die "the volume needs at least 512M"
+            (umask 077 && truncate -s "$bytes" -- "$image")
+            created_image=$image
+        elif [ -n "$size" ]; then
+            die "--size is only for a new image; $image exists"
+        fi
+        attach_image
+        disk=$loop
+        type=disk
+    else
+        [ -z "$size" ] || die "--size is only for a new image"
+        target=$device
+        disk=$(readlink -f -- "$device")
+        [ -b "$disk" ] || die "not a block device: $device"
+        type=$(lsblk -dnro TYPE "$disk")
+        case "$type" in
+            disk | loop | part) ;;
+            *) die "refusing $device: unsupported device type $type" ;;
+        esac
+    fi
+
+    assert_unused "$disk"
+    # Without partition scanning the new partition would never appear.
+    if [ "$type" = loop ]; then
+        [ "$(<"/sys/class/block/${disk##*/}/loop/partscan")" = 1 ] \
+            || die "refusing $target: loop device without partition scanning; use --image"
+        type=disk
+    fi
+    [ "$(blockdev --getro "$disk")" -eq 0 ] || die "$target is read-only"
+    [ "$(blockdev --getsize64 "$disk")" -ge "$min_bytes" ] \
+        || die "the volume needs at least 512M"
+
+    done_part=$(find_provisioned "$disk")
+    if [ -n "$done_part" ] && [ "$reformat" -eq 0 ]; then
+        info "already provisioned, nothing changed: $target"
+        return 0
+    fi
+    [ -n "$created_image" ] || confirm_target "$target" "$disk"
+    read_passphrase new
+
+    # wipefs opens each node exclusively and fails when the kernel holds it,
+    # which also catches users that the checks above do not know.
+    mapfile -t nodes < <(nodes_of "$disk")
+    for ((i = ${#nodes[@]} - 1; i >= 0; i--)); do
+        node=${nodes[i]}
+        wipefs -qa "$node" || die "$node is busy; nothing was formatted"
+    done
+
+    if [ "$type" = disk ]; then
+        printf 'label: gpt\ntype=%s, name="%s"\n' "$luks_part_type" "$label" \
+            | sfdisk --quiet --wipe always "$disk"
+        part=$(first_partition "$disk")
+    else
+        part=$disk
+        parent=$(lsblk -dnrpo PKNAME "$disk")
+        i=$(<"/sys/class/block/${disk##*/}/partition")
+        # The parent may be the running live stick, so change only its table.
+        if [ "$(blkid -p -s PTTYPE -o value "$parent" 2>/dev/null)" != gpt ] \
+            || ! sfdisk --quiet --force --no-reread --no-tell-kernel \
+                --part-label "$parent" "$i" "$label"; then
+            info "note: no GPT name set on $part; boot finds it by its LUKS2 label"
+        fi
+    fi
+
+    info "formatting $part as LUKS2 (argon2id)"
+    format_volume
+    # The label is the completion mark: an interrupted init never looks done.
+    cryptsetup config "$part" --label "$label" --subsystem hzarchiso
+    sync
+    created_image=""
+    info "provisioned $target"
+}
+
+cmd_open() {
+    local base=${root_dir:-$run_dir/mnt}
+    session_is_persistent && die "this session already runs on the companion volume"
+    [ ! -e "$mapped" ] || die "a companion volume is already open"
+    locate_volume
+    read_passphrase
+    open_luks
+    mount_top
+    enforce_modes
+    umount_top
+    mount_subvolume @cow "$base/cow"
+    mount_subvolume @home "$base/home"
+    mount_subvolume @vault "$base/vault"
+    info "opened $part below $base"
+}
+
+cmd_close() {
+    session_is_persistent && die "this session runs on the companion volume; shut down to lock it"
+    [ -e "$mapped" ] || { info "already closed"; return 0; }
+    unmount_all || die "a mount is busy; the volume stays open"
+    cryptsetup close "$mapper"
+    info "closed"
+}
+
+cmd_vault_unlock() {
+    if vault_is_mounted; then
+        info "vault already unlocked at $vault_dir"
+        return 0
+    fi
+    ! mountpoint -q "$vault_dir" || die "$vault_dir is another mount"
+    if [ -e "$mapped" ]; then
+        part=$(cryptsetup status "$mapper" | awk '$1 == "device:" { print $2 }')
+        read_passphrase
+        with_passphrase cryptsetup open --type luks2 --test-passphrase "$part" \
+            || die "wrong passphrase; the vault stays locked"
+    else
+        locate_volume
+        read_passphrase
+        open_luks
+    fi
+    mount_top
+    enforce_modes
+    umount_top
+    mount_subvolume @vault "$vault_dir"
+    info "vault unlocked at $vault_dir"
+}
+
+cmd_vault_lock() {
+    if vault_is_mounted; then
+        umount "$vault_dir" || die "the vault is busy and stays unlocked"
+    fi
+    if [ -e "$mapped" ]; then
+        if session_is_persistent || findmnt -n -S "$mapped" >/dev/null; then
+            info "vault unmounted; the volume key stays loaded for the other subvolumes"
+            return 0
+        fi
+        cryptsetup close "$mapper"
+    fi
+    info "vault locked"
+}
+
+cmd_vault_status() {
+    if vault_is_mounted; then info unlocked; else info locked; fi
+}
+
+cmd_status() {
+    if session_is_persistent; then
+        info "session: persistent"
+    elif [ -s "$run_dir/fallback" ]; then
+        info "session: stateless ($(<"$run_dir/fallback"))"
+    else
+        info "session: stateless"
+    fi
+    if [ -e "$mapped" ]; then
+        info "volume: open ($(cryptsetup status "$mapper" | awk '$1 == "device:" { print $2 }'))"
+        findmnt -no TARGET,SOURCE,OPTIONS -S "$mapped" || true
+    else
+        info "volume: closed"
+    fi
+    info "vault: $(cmd_vault_status)"
+}
+
+# Called by hz-persist-prepare.service before the subvolumes are mounted.
+cmd_boot_prepare() {
+    local src name stage
+    session_is_persistent || die "not a persistent session"
+    mount_top
+    enforce_modes
+    # @home hides the home directories of the image, so copy each one that is
+    # missing. The rename makes an interrupted copy start over.
+    rm -rf -- "$top/@home"/.hz-seed.*
+    for src in /home/*/; do
+        [ -d "$src" ] || continue
+        name=$(basename -- "$src")
+        [ ! -e "$top/@home/$name" ] || continue
+        stage=$top/@home/.hz-seed.$name
+        cp -aT -- "$src" "$stage"
+        mv -T -- "$stage" "$top/@home/$name"
+        info "seeded /home/$name"
+    done
+    umount_top
+}
+
+command=${1:-}
+[ "$#" -eq 0 ] || shift
+if [ "$command" = vault ]; then
+    command="vault-${1:-}"
+    [ "$#" -eq 0 ] || shift
+fi
+
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --device | --image | --size | --root | --confirm | --passphrase-file)
+            [ -n "${2:-}" ] || die "$1 needs a value"
+            case "$1" in
+                --device) device=$2 ;;
+                --image) image=$2 ;;
+                --size) size=$2 ;;
+                --root) root_dir=$2 ;;
+                --confirm) confirm=$2 ;;
+                --passphrase-file) passphrase_file=$2 ;;
+            esac
+            shift 2
+            ;;
+        --reformat) reformat=1; shift ;;
+        --no-journal) journal=0; shift ;;
+        -h | --help) usage; exit 0 ;;
+        *) die "unknown option: $1" ;;
+    esac
+done
+[ -z "$device" ] || [ -z "$image" ] || die "use either --device or --image"
+
+case "$command" in
+    init | open | close | status | vault-unlock | vault-lock | vault-status | boot-prepare) ;;
+    -h | --help | help) usage; exit 0 ;;
+    *) usage >&2; exit 2 ;;
+esac
+
+[ "$(id -u)" -eq 0 ] || die "run as root"
+trap cleanup EXIT
+need cryptsetup findmnt lsblk blkid losetup mountpoint
+"cmd_${command//-/_}"

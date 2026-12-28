@@ -21,6 +21,12 @@ check:
 	./scripts/hzarchiso-profile-check-selftest
 	./scripts/hzarchiso-aur-repo-check-selftest
 	./scripts/hzarchiso-aur-repo-build-selftest
+	./scripts/hz-persist-selftest
+
+# Formats loopback images, so it needs root, loop devices and dm-crypt.
+.PHONY: persist-check
+persist-check:
+	sudo ./scripts/hz-persist-selftest --live
 
 .PHONY: aur-repo
 aur-repo:
