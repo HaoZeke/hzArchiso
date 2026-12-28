@@ -16,10 +16,13 @@ import (
 )
 
 const (
-	defaultBackend  = "/usr/local/bin/hz-install"
-	profileRGX1     = "rgx1gen11"
-	profileAM5Terra = "rgam5terra"
-	profileLat5340  = "rglat5340"
+	defaultBackend    = "/usr/local/bin/hz-install"
+	profileGeneric    = "generic"
+	profileRGX1       = "rgx1gen11"
+	profileAM5Terra   = "rgam5terra"
+	profileLat5340    = "rglat5340"
+	profileSurf       = "surf"
+	profileSurfKernel = "rgSURFLat"
 )
 
 var (
@@ -112,7 +115,7 @@ func parseArgs(args []string, output io.Writer) (installConfig, error) {
 	fs := flag.NewFlagSet("hz-install-tui", flag.ContinueOnError)
 	fs.SetOutput(output)
 	fs.BoolVar(&cfg.dryRun, "dry-run", false, "render archinstall JSON but do not install")
-	fs.StringVar(&cfg.profile, "profile", cfg.profile, "machine profile: rgx1gen11, rgam5terra, or rglat5340")
+	fs.StringVar(&cfg.profile, "profile", cfg.profile, "machine profile: generic, rgx1gen11, rglat5340, surf, or rgam5terra")
 	fs.StringVar(&cfg.targetDisk, "target-disk", cfg.targetDisk, "whole disk to partition")
 	fs.StringVar(&cfg.hostname, "hostname", cfg.hostname, "installed hostname")
 	fs.StringVar(&cfg.username, "username", cfg.username, "primary sudo user")
@@ -164,9 +167,13 @@ func validateConfig(cfg installConfig) error {
 	}
 }
 
+func foldProfile(profile string) string {
+	return strings.ToLower(strings.TrimSpace(profile))
+}
+
 func validProfile(profile string) bool {
-	switch profile {
-	case profileRGX1, profileAM5Terra, profileLat5340:
+	switch foldProfile(profile) {
+	case profileGeneric, profileRGX1, profileAM5Terra, profileLat5340, profileSurf, "rgsurflat":
 		return true
 	default:
 		return false
@@ -174,13 +181,18 @@ func validProfile(profile string) bool {
 }
 
 func profileDefaultName(profile string) (string, bool) {
-	switch profile {
+	switch foldProfile(profile) {
+	case profileGeneric:
+		return profileGeneric, true
 	case profileRGX1:
 		return profileRGX1, true
 	case profileAM5Terra:
 		return profileAM5Terra, true
 	case profileLat5340:
 		return profileLat5340, true
+	case profileSurf, "rgsurflat":
+		// The selector's kernel profile is the installed name.
+		return profileSurfKernel, true
 	default:
 		return "", false
 	}
@@ -268,7 +280,7 @@ type fieldSpec struct {
 }
 
 var fields = []fieldSpec{
-	{label: "Profile", help: "Machine profile for hardware packages and defaults.", placeholder: "rgx1gen11, rgam5terra, or rglat5340"},
+	{label: "Profile", help: "Machine profile for hardware packages and defaults.", placeholder: "generic, rgx1gen11, rglat5340, surf, or rgam5terra"},
 	{label: "Target disk", help: "Whole disk path. This installer wipes it.", placeholder: "/dev/nvme0n1"},
 	{label: "Hostname", help: "Installed system hostname.", placeholder: profileRGX1},
 	{label: "Username", help: "Primary sudo user.", placeholder: "rgoswami"},

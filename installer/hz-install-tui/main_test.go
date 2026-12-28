@@ -128,6 +128,59 @@ func TestProfileFieldUpdatesHostDefaults(t *testing.T) {
 	}
 }
 
+func TestParseArgsAppliesSurfAlias(t *testing.T) {
+	cfg, err := parseArgs([]string{
+		"--profile", "rgSURFLat",
+		"--target-disk", "/dev/nvme0n1",
+	}, io.Discard)
+	if err != nil {
+		t.Fatalf("parseArgs returned error: %v", err)
+	}
+	if cfg.profile != "rgSURFLat" {
+		t.Fatalf("profile = %q, want rgSURFLat", cfg.profile)
+	}
+	if cfg.hostname != "rgSURFLat" {
+		t.Fatalf("hostname = %q, want rgSURFLat", cfg.hostname)
+	}
+	if cfg.machineName != "rgSURFLat" {
+		t.Fatalf("machineName = %q, want rgSURFLat", cfg.machineName)
+	}
+}
+
+func TestParseArgsAppliesGenericProfile(t *testing.T) {
+	cfg, err := parseArgs([]string{
+		"--profile", "generic",
+		"--target-disk", "/dev/nvme0n1",
+	}, io.Discard)
+	if err != nil {
+		t.Fatalf("parseArgs returned error: %v", err)
+	}
+	if cfg.hostname != "generic" {
+		t.Fatalf("hostname = %q, want generic", cfg.hostname)
+	}
+	if cfg.machineName != "generic" {
+		t.Fatalf("machineName = %q, want generic", cfg.machineName)
+	}
+}
+
+func TestProfileFieldUpdatesSurfHostDefaults(t *testing.T) {
+	m := newModel(testConfig())
+	m.field = fieldProfile
+	m.loadField()
+	m.input.SetValue("surf")
+	m.saveField()
+
+	if m.cfg.profile != "surf" {
+		t.Fatalf("profile = %q, want surf", m.cfg.profile)
+	}
+	if m.cfg.hostname != "rgSURFLat" {
+		t.Fatalf("hostname = %q, want rgSURFLat", m.cfg.hostname)
+	}
+	if m.cfg.machineName != "rgSURFLat" {
+		t.Fatalf("machineName = %q, want rgSURFLat", m.cfg.machineName)
+	}
+}
+
 func TestParseArgsAppliesLatitudeProfileDefaults(t *testing.T) {
 	cfg, err := parseArgs([]string{
 		"--profile", "rglat5340",

@@ -1,0 +1,364 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+repo_root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+installer="${repo_root}/hzLinux/airootfs/usr/local/bin/hz-install"
+bundled="${repo_root}/hzLinux/airootfs/usr/local/lib/hzarchiso/linux-rg-archiso-profile"
+
+fail() {
+    printf 'FAIL: %s\n' "$*" >&2
+    exit 1
+}
+
+assert_jq() {
+    local file="$1"
+    shift
+    local filter="$1"
+    shift
+    local message="$1"
+    shift
+    jq -e "$@" "$filter" "$file" >/dev/null || fail "$message"
+}
+
+digest() {
+    sha256sum "$1" | awk '{print $1}'
+}
+
+command -v jq >/dev/null 2>&1 || fail "jq is required for this selftest"
+test -x "$installer" || fail "missing installer: $installer"
+test -x "$bundled" || fail "missing profile selector: $bundled"
+
+tmpdir=$(mktemp -d)
+trap 'rm -rf "$tmpdir"' EXIT
+
+write_dmi() {
+    local dir=$1
+    shift
+    mkdir -p "$dir"
+    while [ "$#" -gt 0 ]; do
+        printf '%s\n' "$2" >"$dir/$1"
+        shift 2
+    done
+}
+
+empty="$tmpdir/dmi-empty"
+lat="$tmpdir/dmi-lat"
+surf_dmi="$tmpdir/dmi-surf"
+amd="$tmpdir/dmi-amd"
+mkdir -p "$empty"
+write_dmi "$lat" \
+    product_name "Latitude 5340" \
+    product_version "Latitude 5340"
+write_dmi "$surf_dmi" \
+    product_name "Latitude 7430" \
+    product_version "Latitude 7430"
+write_dmi "$amd" \
+    sys_vendor AuthenticAMD \
+    product_name "B650I Lightning WiFi" \
+    board_name "B650I Lightning WiFi"
+
+render() {
+    local dest=$1
+    shift
+    mkdir -p "$dest"
+    if ! "$installer" --dry-run --target-disk /dev/testdisk --output-dir "$dest" "$@" \
+        >"$dest/stdout" 2>"$dest/stderr"; then
+        cat "$dest/stderr" >&2
+        fail "dry-run failed"
+    fi
+    test -s "$dest/user_configuration.json" || fail "missing user_configuration.json"
+    jq empty "$dest/user_configuration.json" >/dev/null || fail "config is not valid JSON"
+}
+
+expect_env() {
+    local dest=$1 profile=$2 kernel=$3 source=$4 detected=$5
+    local want got
+    want=$(printf 'profile=%s\nkernel_profile=%s\nsource=%s\ndetected=%s\n' \
+        "$profile" "$kernel" "$source" "$detected")
+    got=$(cat "$dest/linux-rg-profile.env")
+    if [ "$got" != "$want" ]; then
+        printf 'want:\n%s\n--- got:\n%s\n' "$want" "$got" >&2
+        fail "profile env mismatch"
+    fi
+    local mode
+    mode=$(stat -c '%a' "$dest/linux-rg-profile.env")
+    [ "$mode" = "600" ] || fail "profile env mode is $mode"
+}
+
+# Digests of the three profiles that already had an install JSON.
+# The selector must leave those files byte-for-byte the same.
+x1="$tmpdir/x1"
+render "$x1" \
+    --dmi-dir "$empty" \
+    --hostname rgx1gen11 \
+    --username rgoswami \
+    --timezone America/Chicago
+[ "$(digest "$x1/user_configuration.json")" = "2b03ac66bc3687fb490dfcb8172d6a55159b32c07fb88a8bb5eb026579e9f687" ] \
+    || fail "default profile JSON changed"
+expect_env "$x1" rgx1gen11 rgx1gen11 argument generic
+
+x1_explicit="$tmpdir/x1-explicit"
+render "$x1_explicit" \
+    --profile rgx1gen11 \
+    --dmi-dir "$empty" \
+    --hostname rgx1gen11 \
+    --username rgoswami \
+    --timezone America/Chicago
+cmp -s "$x1/user_configuration.json" "$x1_explicit/user_configuration.json" \
+    || fail "explicit rgx1gen11 JSON differs from the default"
+
+lat_out="$tmpdir/lat"
+render "$lat_out" --profile rglat5340 --dmi-dir "$empty"
+[ "$(digest "$lat_out/user_configuration.json")" = "efba83e25eb2e9f21fc1e868bff61535857e6ef02cfc8ddb764f76d877d10548" ] \
+    || fail "rglat5340 JSON changed"
+expect_env "$lat_out" rglat5340 rglat5340 argument generic
+
+terra="$tmpdir/terra"
+render "$terra" \
+    --profile rgam5terra \
+    --dmi-dir "$empty" \
+    --username rgoswami \
+    --timezone America/Chicago
+[ "$(digest "$terra/user_configuration.json")" = "7d4c116aed0fc190b78b614aac20a3b8e7c44f9fa219f8e308d64cd551999017" ] \
+    || fail "rgam5terra JSON changed"
+expect_env "$terra" rgam5terra rgam5terra argument generic
+for pkg in amd-ucode linux-rg linux-rg-headers nvidia-open-dkms nvidia-utils nvidia-settings opencl-nvidia tuned tuned-ppd; do
+    # shellcheck disable=SC2016
+    assert_jq "$terra/user_configuration.json" '.packages | index($pkg)' "rgam5terra package missing: $pkg" --arg pkg "$pkg"
+done
+assert_jq "$terra/user_configuration.json" '.kernels == ["linux", "linux-lts", "linux-rg"]' "rgam5terra kernels changed"
+
+# A Terra hostname does not select the Terra package set.
+named="$tmpdir/named-like-terra"
+render "$named" \
+    --dmi-dir "$empty" \
+    --hostname rgam5terra \
+    --machine-name rgam5terra
+assert_jq "$named/user_configuration.json" '.hostname == "rgam5terra"' "explicit hostname was not kept"
+assert_jq "$named/user_configuration.json" '.kernels == ["linux", "linux-lts"]' "hostname selected a kernel"
+if jq -e '.packages | index("nvidia-open-dkms")' "$named/user_configuration.json" >/dev/null; then
+    fail "hostname selected the desktop GPU stack"
+fi
+if jq -e '.packages | index("amd-ucode")' "$named/user_configuration.json" >/dev/null; then
+    fail "hostname selected AMD microcode"
+fi
+expect_env "$named" rgx1gen11 rgx1gen11 argument generic
+
+generic="$tmpdir/generic"
+render "$generic" --profile generic --dmi-dir "$empty"
+expect_env "$generic" generic generic argument generic
+assert_jq "$generic/user_configuration.json" '.hostname == "generic"' "generic hostname default missing"
+assert_jq "$generic/user_configuration.json" '.kernels == ["linux", "linux-lts"]' "generic kernels changed"
+# rgx1gen11 adds the host firewall packages on top of the shared list.
+# generic keeps that shared list and does not take the firewall packages.
+jq -S '.packages - ["nftables", "geoclue", "firejail", "bpf", "unbound", "wireguard-tools"]' \
+    "$x1/user_configuration.json" >"$tmpdir/x1-packages.json"
+jq -S '.packages' "$generic/user_configuration.json" >"$tmpdir/generic-packages.json"
+cmp -s "$tmpdir/x1-packages.json" "$tmpdir/generic-packages.json" \
+    || fail "generic package list differs from the shared list"
+for pkg in nvidia-open-dkms amd-ucode intel-ucode linux-rg; do
+    if jq -e --arg pkg "$pkg" '.packages | index($pkg)' "$generic/user_configuration.json" >/dev/null; then
+        fail "generic gained a machine package: $pkg"
+    fi
+done
+
+surf_out="$tmpdir/surf"
+render "$surf_out" --profile surf --dmi-dir "$empty"
+expect_env "$surf_out" surf rgSURFLat argument generic
+assert_jq "$surf_out/user_configuration.json" '.hostname == "rgSURFLat"' "surf installed name missing"
+assert_jq "$surf_out/user_configuration.json" '.kernels == ["linux", "linux-lts"]' "surf must keep the stock kernels"
+for pkg in intel-ucode sof-firmware alsa-ucm-conf intel-media-driver vulkan-intel intel-gpu-tools; do
+    # shellcheck disable=SC2016
+    assert_jq "$surf_out/user_configuration.json" '.packages | index($pkg)' "surf package missing: $pkg" --arg pkg "$pkg"
+done
+for pkg in amd-ucode nvidia-open-dkms linux-rg tuned; do
+    if jq -e --arg pkg "$pkg" '.packages | index($pkg)' "$surf_out/user_configuration.json" >/dev/null; then
+        fail "surf should not install desktop package: $pkg"
+    fi
+done
+assert_jq "$surf_out/user_configuration.json" 'any(.["custom_commands"][]; contains("machine_name = \"rgSURFLat\""))' "surf machine name missing"
+assert_jq "$surf_out/user_configuration.json" 'any(.["custom_commands"][]; contains("have_cuda = \"no\""))' "surf must not enable CUDA"
+
+alias_out="$tmpdir/alias"
+LINUX_RG_ARCHISO_PROFILE="$bundled" render "$alias_out" --profile rgSURFLat --dmi-dir "$empty"
+expect_env "$alias_out" surf rgSURFLat argument generic
+cmp -s "$surf_out/user_configuration.json" "$alias_out/user_configuration.json" \
+    || fail "rgSURFLat alias JSON differs from surf"
+
+upper="$tmpdir/upper"
+render "$upper" --profile SURF --dmi-dir "$empty"
+cmp -s "$surf_out/user_configuration.json" "$upper/user_configuration.json" \
+    || fail "upper-case surf JSON differs from surf"
+
+# DMI selection, not the hostname.
+select_terra="$tmpdir/select-terra"
+render "$select_terra" --select --dmi-dir "$amd" </dev/null
+expect_env "$select_terra" rgam5terra rgam5terra dmi rgam5terra
+cmp -s "$terra/user_configuration.json" "$select_terra/user_configuration.json" \
+    || fail "DMI Terra JSON differs from --profile rgam5terra"
+
+select_lat="$tmpdir/select-lat"
+render "$select_lat" --select --dmi-dir "$lat" </dev/null
+expect_env "$select_lat" rglat5340 rglat5340 dmi rglat5340
+cmp -s "$lat_out/user_configuration.json" "$select_lat/user_configuration.json" \
+    || fail "DMI Latitude JSON differs from --profile rglat5340"
+
+select_surf="$tmpdir/select-surf"
+render "$select_surf" --select --dmi-dir "$surf_dmi" </dev/null
+expect_env "$select_surf" surf rgSURFLat dmi surf
+cmp -s "$surf_out/user_configuration.json" "$select_surf/user_configuration.json" \
+    || fail "DMI Latitude 7430 JSON differs from --profile surf"
+
+select_generic="$tmpdir/select-generic"
+render "$select_generic" --select --dmi-dir "$empty" </dev/null
+expect_env "$select_generic" generic generic fallback generic
+cmp -s "$generic/user_configuration.json" "$select_generic/user_configuration.json" \
+    || fail "unrecognized DMI JSON differs from --profile generic"
+
+menu_terra="$tmpdir/menu-terra"
+printf '5\n' | render "$menu_terra" --select --interactive --dmi-dir "$empty"
+expect_env "$menu_terra" rgam5terra rgam5terra menu generic
+cmp -s "$terra/user_configuration.json" "$menu_terra/user_configuration.json" \
+    || fail "menu choice 5 JSON differs from rgam5terra"
+
+menu_keep="$tmpdir/menu-keep"
+printf '\n' | render "$menu_keep" --select --interactive --dmi-dir "$lat"
+expect_env "$menu_keep" rglat5340 rglat5340 menu rglat5340
+
+env_file="$tmpdir/profile.env"
+cat >"$env_file" <<'EOF'
+profile=rgam5terra
+kernel_profile=rgam5terra
+source=dmi
+detected=rgam5terra
+EOF
+env_out="$tmpdir/from-env"
+LINUX_RG_ARCHISO_PROFILE_ENV="$env_file" render "$env_out" --dmi-dir "$empty"
+expect_env "$env_out" rgam5terra rgam5terra dmi rgam5terra
+cmp -s "$terra/user_configuration.json" "$env_out/user_configuration.json" \
+    || fail "selector env JSON differs from rgam5terra"
+
+# An explicit profile wins over a stale env file.
+env_override="$tmpdir/env-override"
+LINUX_RG_ARCHISO_PROFILE_ENV="$env_file" render "$env_override" --profile rgx1gen11 --dmi-dir "$empty" \
+    --hostname rgx1gen11 --username rgoswami --timezone America/Chicago
+cmp -s "$x1/user_configuration.json" "$env_override/user_configuration.json" \
+    || fail "an explicit profile did not win over the env file"
+
+bad_env="$tmpdir/bad.env"
+cat >"$bad_env" <<'EOF'
+profile=rgx1gen11
+kernel_profile=rgam5terra
+source=argument
+detected=generic
+EOF
+if LINUX_RG_ARCHISO_PROFILE_ENV="$bad_env" "$installer" --dry-run --target-disk /dev/testdisk \
+    --output-dir "$tmpdir/bad-env-out" >/dev/null 2>&1; then
+    fail "a mismatched kernel profile should fail"
+fi
+
+alias_env="$tmpdir/alias.env"
+cat >"$alias_env" <<'EOF'
+profile=rgSURFLat
+kernel_profile=rgSURFLat
+source=argument
+detected=generic
+EOF
+if LINUX_RG_ARCHISO_PROFILE_ENV="$alias_env" "$installer" --dry-run --target-disk /dev/testdisk \
+    --output-dir "$tmpdir/alias-env-out" >/dev/null 2>&1; then
+    fail "an env file must already be selector output"
+fi
+
+if "$installer" --dry-run --profile nope --dmi-dir "$empty" --target-disk /dev/testdisk \
+    --output-dir "$tmpdir/bad-profile" >/dev/null 2>&1; then
+    fail "unsupported profile should fail"
+fi
+
+if "$installer" --dry-run --profile surf --select --dmi-dir "$empty" --target-disk /dev/testdisk \
+    --output-dir "$tmpdir/both" >/dev/null 2>&1; then
+    fail "--profile and --select together should fail"
+fi
+
+if printf 'nope\n' | "$installer" --dry-run --select --interactive --dmi-dir "$empty" \
+    --target-disk /dev/testdisk --output-dir "$tmpdir/bad-menu" >/dev/null 2>&1; then
+    fail "an unknown menu choice should fail"
+fi
+
+bad_selector="$tmpdir/bad-selector"
+cat >"$bad_selector" <<'EOF'
+#!/bin/sh
+printf '%s\n' 'selector was not used' >&2
+exit 2
+EOF
+chmod 755 "$bad_selector"
+if LINUX_RG_ARCHISO_PROFILE="$bad_selector" "$installer" --dry-run --profile generic --dmi-dir "$empty" \
+    --target-disk /dev/testdisk --output-dir "$tmpdir/bad-selector-out" >/dev/null 2>"$tmpdir/bad-selector.err"; then
+    fail "the installer ignored the profile selector"
+fi
+grep -F -q 'selector was not used' "$tmpdir/bad-selector.err" || fail "the installer did not run the profile selector"
+
+make_kernel_pkg() {
+    local dest=$1 profile_name=$2 root
+    root="$tmpdir/pkg-root"
+    rm -rf "$root"
+    mkdir -p "$root/usr/share/linux-rg/profiles"
+    printf '%s\n' "# ${profile_name}" >"$root/usr/share/linux-rg/profiles/${profile_name}.config"
+    tar -C "$root" -czf "$dest" usr
+}
+
+wrong_dir="$tmpdir/wrong-pkgs"
+mkdir -p "$wrong_dir"
+make_kernel_pkg "$wrong_dir/linux-rg-7.4-1-x86_64.pkg.tar.gz" rgx1gen11
+printf 'headers\n' >"$wrong_dir/linux-rg-headers-7.4-1-x86_64.pkg.tar.gz"
+if "$installer" --dry-run --profile rgam5terra --dmi-dir "$empty" --linux-rg-dir "$wrong_dir" \
+    --target-disk /dev/testdisk --output-dir "$tmpdir/wrong-pkg-out" >/dev/null 2>"$tmpdir/wrong-pkg.err"; then
+    fail "a linux-rg package for the wrong profile should fail"
+fi
+grep -F -q 'does not contain the rgam5terra profile' "$tmpdir/wrong-pkg.err" \
+    || fail "wrong profile error should name rgam5terra"
+
+right_dir="$tmpdir/right-pkgs"
+mkdir -p "$right_dir"
+make_kernel_pkg "$right_dir/linux-rg-7.4-1-x86_64.pkg.tar.gz" rgam5terra
+printf 'headers\n' >"$right_dir/linux-rg-headers-7.4-1-x86_64.pkg.tar.gz"
+right_out="$tmpdir/right-pkg"
+render "$right_out" --profile rgam5terra --dmi-dir "$empty" --linux-rg-dir "$right_dir" \
+    --username rgoswami --timezone America/Chicago
+cmp -s "$terra/user_configuration.json" "$right_out/user_configuration.json" \
+    || fail "a matching linux-rg package changed the Terra JSON"
+
+# The profile path is the first member, and the listing is longer than a
+# pipe buffer. An early match must still count as the selected profile.
+large_dir="$tmpdir/large-pkgs"
+large_root="$tmpdir/large-root"
+mkdir -p "$large_dir" "$large_root/usr/share/linux-rg/profiles" "$large_root/payload"
+printf '%s\n' '# rgam5terra' >"$large_root/usr/share/linux-rg/profiles/rgam5terra.config"
+large_names=()
+large_i=0
+while [ "$large_i" -lt 1000 ]; do
+    large_rel=$(printf 'payload/module-%04d-with-a-long-name-so-the-tar-listing-fills-the-pipe-buffer.txt' "$large_i")
+    printf 'x\n' >"$large_root/$large_rel"
+    large_names+=("$large_rel")
+    large_i=$((large_i + 1))
+done
+tar -C "$large_root" -czf "$large_dir/linux-rg-7.4-1-x86_64.pkg.tar.gz" \
+    usr/share/linux-rg/profiles/rgam5terra.config "${large_names[@]}"
+printf 'headers\n' >"$large_dir/linux-rg-headers-7.4-1-x86_64.pkg.tar.gz"
+large_list=$(tar -tf "$large_dir/linux-rg-7.4-1-x86_64.pkg.tar.gz")
+[ "${large_list%%$'\n'*}" = "usr/share/linux-rg/profiles/rgam5terra.config" ] \
+    || fail "large package should list the profile path first"
+[ "${#large_list}" -gt 65536 ] || fail "large package listing is too small"
+large_out="$tmpdir/large-pkg"
+render "$large_out" --profile rgam5terra --dmi-dir "$empty" --linux-rg-dir "$large_dir" \
+    --username rgoswami --timezone America/Chicago
+cmp -s "$terra/user_configuration.json" "$large_out/user_configuration.json" \
+    || fail "a linux-rg package with an early profile path was rejected"
+
+# The ThinkPad render ignores a Terra package sitting in the package directory.
+ignored="$tmpdir/ignored"
+render "$ignored" --profile rgx1gen11 --dmi-dir "$empty" --linux-rg-dir "$right_dir" \
+    --hostname rgx1gen11 --username rgoswami --timezone America/Chicago
+cmp -s "$x1/user_configuration.json" "$ignored/user_configuration.json" \
+    || fail "a package directory changed the ThinkPad JSON"
+
+printf 'ok\n'
