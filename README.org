@@ -255,17 +255,22 @@ Measured on 2026-12-28 in QEMU without KVM, on ISOs built from this profile
 with a reduced package set:
 
 - A build with ~linux-rg~ 7.4-15 shows the extra entry in both menus, with stock
-  ~linux~ preselected. Both entries boot ~7.4.0-15-rg~.
+  ~linux~ preselected. Stock ~linux~ boots ~vmlinuz-linux~ (~7.3.11-arch1-2~ in
+  that run). The ~linux-rg~ entry boots ~7.4.0-15-rg~. The live log from that
+  run booted the BIOS ~linux-rg~ entry.
 - A build without packages has one kernel and no ~linux-rg~ entry.
 - A connection to port 22 from outside is dropped. Interfaces named
   ~tailscale0~, ~virbr0~, ~docker0~ and ~podman0~ reach it; ~eth9~ does not.
 - With port 22 opened, ~sshd~ refuses the old password of ~hzlinarch~ and an
   empty one for ~root~, and accepts a key. ~su~ refuses the old password too.
 - Sway starts on tty1 without a login, and tty2 opens a shell.
-- Emergency mode offers a root shell.
 
-Not tested: real hardware, a real tailnet, the ~offlineInst.sh~ copy, and the full
-package set.
+Emergency and rescue units set ~SYSTEMD_SULOGIN_FORCE=1~, which lets a locked
+root log in. That setting was read from the units. No emergency-mode shell was
+captured in this run.
+
+Not tested: real hardware, a real tailnet, the ~offlineInst.sh~ copy, a live
+emergency-mode shell, and the full package set.
 
 * Companion persistence
 The default boot entry stays stateless: writes go to RAM and are gone after a
