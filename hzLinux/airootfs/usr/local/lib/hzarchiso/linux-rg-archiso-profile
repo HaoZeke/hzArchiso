@@ -1,0 +1,276 @@
+#!/usr/bin/env bash
+# Choose the linux-rg machine profile for an install image.
+#
+# stdout is four key=value lines: profile, kernel_profile, source, and
+# detected. Prompts go to stderr.
+#
+#   linux-rg-archiso-profile [--profile NAME] [--dmi-dir DIR] [--interactive]
+#
+# --profile selects generic, rgx1gen11, rglat5340, surf, or rgam5terra.
+# rgSURFLat is the kernel name of surf. With no --profile, DMI is read
+# from /sys/class/dmi/id, or from --dmi-dir. A machine that matches none
+# of the profiles is generic.
+#
+#   ThinkPad X1 Carbon Gen 11, product 21HM....  -> rgx1gen11
+#   Dell Latitude 5340                           -> rglat5340
+#   Dell Latitude 7430                           -> surf (kernel rgSURFLat)
+#   ASRock B650I Lightning                       -> rgam5terra
+#
+# A terminal with no --profile, or --interactive, prints a menu and reads
+# one choice from stdin. An empty choice keeps the detected profile.
+set -euo pipefail
+
+usage() {
+  cat <<'EOF'
+Usage: linux-rg-archiso-profile [--profile NAME] [--dmi-dir DIR] [--interactive]
+
+Print the linux-rg profile for an install image. stdout is:
+  profile=<name>
+  kernel_profile=<name>
+  source=<argument|menu|dmi|fallback>
+  detected=<name>
+EOF
+}
+
+fail() {
+  printf 'error: %s\n' "$1" >&2
+  exit 2
+}
+
+profiles=(generic rgx1gen11 rglat5340 surf rgam5terra)
+
+canonical_profile() {
+  local folded
+  folded=$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')
+  case $folded in
+    generic | rgx1gen11 | rglat5340 | rgam5terra)
+      printf '%s\n' "$folded"
+      ;;
+    surf | rgsurflat)
+      printf '%s\n' surf
+      ;;
+    *)
+      return 1
+      ;;
+  esac
+}
+
+kernel_profile() {
+  case $1 in
+    surf) printf '%s\n' rgSURFLat ;;
+    generic | rgx1gen11 | rglat5340 | rgam5terra) printf '%s\n' "$1" ;;
+    *) return 1 ;;
+  esac
+}
+
+trim() {
+  local value=$1
+  value=${value#"${value%%[![:space:]]*}"}
+  value=${value%"${value##*[![:space:]]}"}
+  printf '%s' "$value"
+}
+
+read_dmi() {
+  local file=$1
+  local line=""
+  [[ -f $file && -r $file ]] || return 0
+  IFS= read -r line <"$file" || true
+  line=${line%$'\r'}
+  trim "$line"
+}
+
+contains_ci() {
+  local hay=$1 needle=$2
+  local folded_hay folded_needle
+  folded_hay=$(printf '%s' "$hay" | tr '[:upper:]' '[:lower:]')
+  folded_needle=$(printf '%s' "$needle" | tr '[:upper:]' '[:lower:]')
+  [[ $folded_hay == *"$folded_needle"* ]]
+}
+
+starts_ci() {
+  local hay=$1 needle=$2
+  local folded_hay folded_needle
+  folded_hay=$(printf '%s' "$hay" | tr '[:upper:]' '[:lower:]')
+  folded_needle=$(printf '%s' "$needle" | tr '[:upper:]' '[:lower:]')
+  [[ $folded_hay == "$folded_needle"* ]]
+}
+
+detect_profile() {
+  local dir=$1
+  local product_name product_version product_sku product_family board_name
+  product_name=$(read_dmi "$dir/product_name")
+  product_version=$(read_dmi "$dir/product_version")
+  product_sku=$(read_dmi "$dir/product_sku")
+  product_family=$(read_dmi "$dir/product_family")
+  board_name=$(read_dmi "$dir/board_name")
+
+  if contains_ci "$product_name" "X1 Carbon Gen 11" \
+    || contains_ci "$product_version" "X1 Carbon Gen 11" \
+    || contains_ci "$product_family" "X1 Carbon Gen 11" \
+    || starts_ci "$product_name" "21HM" \
+    || starts_ci "$product_sku" "21HM" \
+    || starts_ci "$product_version" "21HM"; then
+    printf '%s\n' rgx1gen11
+    return 0
+  fi
+  if contains_ci "$product_name" "Latitude 5340" \
+    || contains_ci "$product_version" "Latitude 5340"; then
+    printf '%s\n' rglat5340
+    return 0
+  fi
+  if contains_ci "$product_name" "Latitude 7430" \
+    || contains_ci "$product_version" "Latitude 7430"; then
+    printf '%s\n' surf
+    return 0
+  fi
+  if contains_ci "$board_name" "B650I Lightning" \
+    || contains_ci "$product_name" "B650I Lightning"; then
+    printf '%s\n' rgam5terra
+    return 0
+  fi
+  printf '%s\n' generic
+}
+
+emit() {
+  local profile=$1 source=$2 detected=$3
+  local kernel
+  kernel=$(kernel_profile "$profile")
+  printf 'profile=%s\n' "$profile"
+  printf 'kernel_profile=%s\n' "$kernel"
+  printf 'source=%s\n' "$source"
+  printf 'detected=%s\n' "$detected"
+}
+
+menu_default() {
+  local detected=$1
+  local i
+  for i in "${!profiles[@]}"; do
+    if [[ ${profiles[$i]} == "$detected" ]]; then
+      printf '%s\n' "$((i + 1))"
+      return 0
+    fi
+  done
+  printf '%s\n' 1
+}
+
+resolve_choice() {
+  local choice=$1
+  local index name
+  # Three digits is enough for the menu. A longer string wraps in
+  # bash arithmetic and can land on a real profile.
+  if [[ $choice =~ ^[1-9][0-9]{0,2}$ ]]; then
+    index=$((choice - 1))
+    if (( index < 0 || index >= ${#profiles[@]} )); then
+      return 1
+    fi
+    printf '%s\n' "${profiles[$index]}"
+    return 0
+  fi
+  if ! name=$(canonical_profile "$choice"); then
+    return 1
+  fi
+  printf '%s\n' "$name"
+}
+
+choose_from_menu() {
+  local detected=$1
+  local default choice name i
+  default=$(menu_default "$detected")
+  while true; do
+    printf 'Detected profile: %s\n' "$detected" >&2
+    printf 'Select a machine profile:\n' >&2
+    for i in "${!profiles[@]}"; do
+      printf '  %d. %s\n' "$((i + 1))" "${profiles[$i]}" >&2
+    done
+    printf 'Choice [%s]: ' "$default" >&2
+    if ! IFS= read -r choice; then
+      fail "no profile choice"
+    fi
+    choice=$(trim "$choice")
+    if [[ -z $choice ]]; then
+      choice=$default
+    fi
+    if name=$(resolve_choice "$choice"); then
+      printf '%s\n' "$name"
+      return 0
+    fi
+    printf 'error: unknown profile: %s\n' "$choice" >&2
+    if [[ ! -t 0 ]]; then
+      exit 2
+    fi
+  done
+}
+
+profile_arg=""
+dmi_dir=/sys/class/dmi/id
+dmi_explicit=0
+interactive=0
+
+while [[ $# -gt 0 ]]; do
+  case $1 in
+    -h | --help)
+      usage
+      exit 0
+      ;;
+    --profile)
+      [[ $# -ge 2 && -n ${2:-} ]] || fail "--profile needs a name"
+      [[ -z $profile_arg ]] || fail "--profile given twice"
+      profile_arg=$2
+      shift 2
+      ;;
+    --dmi-dir)
+      [[ $# -ge 2 && -n ${2:-} ]] || fail "--dmi-dir needs a directory"
+      dmi_dir=$2
+      dmi_explicit=1
+      shift 2
+      ;;
+    --interactive)
+      interactive=1
+      shift
+      ;;
+    --)
+      shift
+      break
+      ;;
+    -*)
+      fail "unknown option: $1"
+      ;;
+    *)
+      fail "unexpected argument: $1"
+      ;;
+  esac
+done
+if [[ $# -gt 0 ]]; then
+  fail "unexpected argument: $1"
+fi
+if [[ -n $profile_arg && $interactive -eq 1 ]]; then
+  fail "use either --profile or --interactive"
+fi
+if [[ $dmi_explicit -eq 1 && ! -d $dmi_dir ]]; then
+  fail "DMI directory not found: $dmi_dir"
+fi
+
+detected=generic
+if [[ -d $dmi_dir ]]; then
+  detected=$(detect_profile "$dmi_dir")
+fi
+
+if [[ -n $profile_arg ]]; then
+  if ! chosen=$(canonical_profile "$profile_arg"); then
+    fail "unknown profile: $profile_arg"
+  fi
+  emit "$chosen" argument "$detected"
+  exit 0
+fi
+
+if [[ $interactive -eq 1 || -t 0 ]]; then
+  chosen=$(choose_from_menu "$detected")
+  emit "$chosen" menu "$detected"
+  exit 0
+fi
+
+if [[ $detected == generic ]]; then
+  emit generic fallback generic
+else
+  emit "$detected" dmi "$detected"
+fi
