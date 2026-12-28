@@ -105,12 +105,15 @@ session_is_persistent() {
 # --- passphrase ------------------------------------------------------------
 
 read_passphrase() {
-    local again
+    local again LC_ALL=C
     if [ -n "$passphrase_file" ]; then
         [ -r "$passphrase_file" ] || die "passphrase file is not readable: $passphrase_file"
         # Command substitution drops the trailing newline, which nobody can
         # type at the boot prompt.
         passphrase=$(<"$passphrase_file")
+        # The boot prompt stops at the first newline.
+        [[ $passphrase != *$'\n'* ]] \
+            || die "passphrase file has more than one line: $passphrase_file"
     else
         [ -t 0 ] || die "no terminal for the passphrase; use --passphrase-file"
         IFS= read -rs -p 'Companion passphrase: ' passphrase
@@ -126,9 +129,8 @@ read_passphrase() {
         [ "${#passphrase}" -ge "$min_passphrase" ] \
             || die "passphrase needs at least $min_passphrase characters"
         # The boot prompt runs before any keymap is loaded.
-        if LC_ALL=C grep -q '[^ -~]' <<<"$passphrase"; then
-            die "passphrase must be printable ASCII to be typeable at boot"
-        fi
+        [[ $passphrase != *[^' '-'~']* ]] \
+            || die "passphrase must be printable ASCII to be typeable at boot"
     fi
 }
 
@@ -193,6 +195,9 @@ assert_unused() {
         if [ "$(tag_value TYPE "$node")" = iso9660 ]; then
             die "refusing $1: $node holds a live ISO; pass a partition in its free space"
         fi
+        if [ "$(tag_value LABEL "$node")" = ARCHISO_EFI ]; then
+            die "refusing $1: $node is the EFI partition of a live ISO"
+        fi
     done < <(lsblk -nrpo NAME,TYPE "$1")
 }
 
@@ -236,6 +241,26 @@ locate_volume() {
         1) part=${found[0]} ;;
         *) die "several volumes labelled $label: ${found[*]}; pass --device" ;;
     esac
+}
+
+# Sets part to the container behind the open mapping. An explicit target must
+# name that same container, so no option is silently ignored.
+locate_open_volume() {
+    local wanted=""
+    part=$(cryptsetup status "$mapper" | awk '$1 == "device:" { print $2 }')
+    [ -b "$part" ] || die "cannot find the device behind $mapped"
+    if [ -n "$device" ]; then
+        [ -b "$device" ] || die "not a block device: $device"
+        wanted=$(find_provisioned "$device")
+    elif [ -n "$image" ]; then
+        [ -f "$image" ] || die "not a regular image file: $image"
+        wanted=$(losetup -nO NAME -j "$image" | head -n 1)
+        [ -z "$wanted" ] || wanted=$(find_provisioned "$wanted")
+    else
+        return 0
+    fi
+    [ "$wanted" = "$(readlink -f -- "$part")" ] \
+        || die "another companion volume is open ($part), not $device$image; close it first"
 }
 
 # --- volume ----------------------------------------------------------------
@@ -282,9 +307,11 @@ mount_subvolume() {
 
 unmount_all() {
     local targets=() i
-    mapfile -t targets < <(findmnt -nro TARGET -S "$mapped")
+    # The text output of findmnt escapes some characters; JSON is reversible.
+    mapfile -d '' -t targets < <(findmnt -Jlo TARGET -S "$mapped" \
+        | jq -j '.filesystems[].target + "\u0000"')
     for ((i = ${#targets[@]} - 1; i >= 0; i--)); do
-        umount "$(printf '%b' "${targets[i]}")" || return 1
+        umount -- "${targets[i]}" || return 1
     done
 }
 
@@ -340,6 +367,9 @@ cmd_init() {
         target=$device
         disk=$(readlink -f -- "$device")
         [ -b "$disk" ] || die "not a block device: $device"
+        if [[ $disk =~ ^/dev/loop[0-9]+$ ]] && [ ! -e "/sys/class/block/${disk##*/}/loop" ]; then
+            die "refusing $device: no image is attached to this loop device; use --image"
+        fi
         type=$(lsblk -dnro TYPE "$disk")
         case "$type" in
             disk | loop | part) ;;
@@ -430,7 +460,7 @@ cmd_vault_unlock() {
     fi
     ! mountpoint -q "$vault_dir" || die "$vault_dir is another mount"
     if [ -e "$mapped" ]; then
-        part=$(cryptsetup status "$mapper" | awk '$1 == "device:" { print $2 }')
+        locate_open_volume
         read_passphrase
         with_passphrase cryptsetup open --type luks2 --test-passphrase "$part" \
             || die "wrong passphrase; the vault stays locked"
@@ -447,17 +477,20 @@ cmd_vault_unlock() {
 }
 
 cmd_vault_lock() {
+    local was="vault already locked"
     if vault_is_mounted; then
         umount "$vault_dir" || die "the vault is busy and stays unlocked"
+        was="vault unmounted"
     fi
     if [ -e "$mapped" ]; then
         if session_is_persistent || findmnt -n -S "$mapped" >/dev/null; then
-            info "vault unmounted; the volume key stays loaded for the other subvolumes"
+            info "$was; the volume key stays loaded for the other subvolumes"
             return 0
         fi
         cryptsetup close "$mapper"
+        was="vault locked"
     fi
-    info "vault locked"
+    info "$was"
 }
 
 cmd_vault_status() {
@@ -539,5 +572,5 @@ esac
 
 [ "$(id -u)" -eq 0 ] || die "run as root"
 trap cleanup EXIT
-need cryptsetup findmnt lsblk blkid losetup mountpoint
+need cryptsetup findmnt lsblk blkid losetup mountpoint jq
 "cmd_${command//-/_}"
