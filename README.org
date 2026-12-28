@@ -198,6 +198,30 @@ runs on the booted system, after the age identity is in place:
 chezmoi init --apply HaoZeke --branch chezmoi
 #+end_src
 
+* Live firewall
+~nftables.service~ loads ~/etc/nftables.conf~ before the network starts. It
+includes the ruleset that ~hz-install~ gives the installed ~rgx1gen11~
+(~/usr/local/share/hzarchiso/nftables.conf~) and adds the Tailscale port:
+
+| Inbound | Verdict |
+| loopback, replies to outgoing connections | accept |
+| ICMP and ICMPv6 | accept |
+| ~tailscale0~, and UDP 41641 for direct Tailscale peers | accept |
+| ~virbr*~, ~docker0~, ~podman*~ | accept |
+| everything else | drop |
+
+Outgoing traffic is not filtered. Forwarding is limited to those bridges.
+Compose networks (~br-*~) and DHCPv6 replies are not in the list.
+
+#+begin_src bash
+sudo nft list ruleset                                        # rules, drop counter
+sudo nft add rule inet filter input tcp dport 8000 accept    # until reboot
+sudo systemctl restart nftables                              # back to the default
+#+end_src
+
+A restart also removes rules that Docker, libvirt or Tailscale added. Restart
+those services afterwards.
+
 * Companion persistence
 The default boot entry stays stateless: writes go to RAM and are gone after a
 reboot. The ~Persistent Companion, LUKS2~ entry keeps them on one encrypted
