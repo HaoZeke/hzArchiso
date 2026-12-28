@@ -1,0 +1,358 @@
+#!/usr/bin/env bash
+# Checks the companion persistence wiring, and with --live the volume itself.
+set -euo pipefail
+
+repo_root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+profile=$repo_root/hzLinux
+ctl=$profile/airootfs/usr/local/bin/hz-persist-ctl
+hook=$profile/airootfs/etc/initcpio/hooks/hz_persist
+install_hook=$profile/airootfs/etc/initcpio/install/hz_persist
+generator=$profile/airootfs/etc/systemd/system-generators/hz-persist-generator
+init_wrapper=$repo_root/scripts/hz-persist-init
+
+live=0
+case "${1:-}" in
+    "") ;;
+    --live) live=1 ;;
+    *) printf 'usage: hz-persist-selftest [--live]\n' >&2; exit 2 ;;
+esac
+
+fail() {
+    printf 'FAIL: %s\n' "$*" >&2
+    exit 1
+}
+
+pass() {
+    printf 'pass: %s\n' "$*"
+}
+
+# expect_fail PATTERN COMMAND...: the command must fail and print PATTERN.
+expect_fail() {
+    local pattern=$1 out
+    shift
+    if out=$("$@" 2>&1 </dev/null); then fail "expected a failure: $*"; fi
+    grep -qe "$pattern" <<<"$out" || fail "expected '$pattern' from: $* (got: $out)"
+}
+
+tmpdir=$(mktemp -d)
+live_cleanup() { :; }
+trap 'live_cleanup; rm -rf "$tmpdir"' EXIT
+
+check_syntax() {
+    bash -n "$ctl" "$install_hook" "$init_wrapper" "${BASH_SOURCE[0]}"
+    sh -n "$generator"
+    sh -n "$hook"
+    if command -v shellcheck >/dev/null 2>&1; then
+        shellcheck -x "$ctl" "$hook" "$install_hook" "$generator" "$init_wrapper" "${BASH_SOURCE[0]}"
+        pass "syntax and shellcheck"
+    else
+        pass "syntax (shellcheck not installed)"
+    fi
+}
+
+# Prints the kernel options of one entry, or its kernel and initrd lines.
+entry_field() {
+    local loader=$1 id=$2 what=$3
+    case "$loader" in
+        systemd-boot)
+            if [ "$what" = options ]; then
+                sed -n 's/^options  *//p' "$profile/efiboot/loader/entries/$id"
+            else
+                grep -E '^(linux|initrd) ' "$profile/efiboot/loader/entries/$id"
+            fi
+            ;;
+        syslinux)
+            awk -v id="$id" -v what="$what" '
+                $1 == "LABEL" { on = ($2 == id) }
+                on && what == "options" && $1 == "APPEND" { sub(/^APPEND /, ""); print }
+                on && what == "files" && ($1 == "LINUX" || $1 == "INITRD")
+            ' "$profile/syslinux/archiso_sys-linux.cfg"
+            ;;
+        grub)
+            awk -v id="--id '$id'" -v what="$what" '
+                /^menuentry / { on = index($0, id " {") > 0 }
+                on && $1 == "linux" {
+                    if (what == "files") { print $2 } else { $1 = $2 = ""; sub(/^ +/, ""); print }
+                }
+                on && what == "files" && $1 == "initrd"
+            ' "$profile/grub/grub.cfg"
+            ;;
+    esac
+}
+
+check_boot_entries() {
+    local loader stateless persistent base
+    base='archisobasedir=%INSTALL_DIR% archisolabel=%ARCHISO_LABEL%'
+
+    grep -qx 'default 01-archiso-x86_64-linux.conf' "$profile/efiboot/loader/loader.conf" \
+        || fail "systemd-boot default is not the stateless entry"
+    grep -qx 'DEFAULT arch64' "$profile/syslinux/archiso_sys.cfg" \
+        || fail "syslinux default is not the stateless entry"
+    grep -qx 'default=archlinux' "$profile/grub/grub.cfg" \
+        || fail "GRUB default is not the stateless entry"
+
+    while read -r loader stateless persistent; do
+        [ "$(entry_field "$loader" "$stateless" options)" = "$base" ] \
+            || fail "$loader: the stateless entry changed its options"
+        [ "$(entry_field "$loader" "$persistent" options)" = "$base hz_persist=1 cow_persistent=P" ] \
+            || fail "$loader: wrong persistent options"
+        [ -n "$(entry_field "$loader" "$stateless" files)" ] || fail "$loader: no kernel line"
+        [ "$(entry_field "$loader" "$stateless" files)" = "$(entry_field "$loader" "$persistent" files)" ] \
+            || fail "$loader: the entries load different kernels or initramfs images"
+    done <<'ENTRIES'
+systemd-boot 01-archiso-x86_64-linux.conf 03-archiso-x86_64-persistent-linux.conf
+syslinux arch64 arch64persist
+grub archlinux archlinux-persistent
+ENTRIES
+    [ "$(grep -rl hz_persist=1 "$profile/efiboot" "$profile/syslinux" "$profile/grub" | wc -l)" -eq 3 ] \
+        || fail "hz_persist=1 is outside the three persistent entries"
+    pass "boot entries (systemd-boot, syslinux, GRUB)"
+}
+
+check_wiring() {
+    local conf pkg
+    for conf in "$profile/airootfs/etc/mkinitcpio.conf" "$profile/mkinitcpio.conf"; do
+        grep -Eq '^HOOKS=\(.* archiso .* hz_persist\)' "$conf" \
+            || fail "hz_persist does not follow archiso in $conf"
+    done
+    grep -qx 'Storage=volatile' "$profile/airootfs/etc/systemd/journald.conf.d/volatile-storage.conf" \
+        || fail "the image journal is no longer volatile"
+    for pkg in cryptsetup btrfs-progs; do
+        grep -qx "$pkg" "$profile/packages.x86_64" || fail "missing live package: $pkg"
+    done
+    "$repo_root/scripts/hzarchiso-profile-check" "$profile" >/dev/null \
+        || fail "hzarchiso-profile-check failed"
+    pass "initramfs hook order, journal default, packages, profile check"
+}
+
+# Runs the hook with stub commands. FAKE_* variables select what they report.
+run_hook_case() {
+    local dir=$tmpdir/hook
+    rm -rf "$dir"
+    mkdir -p "$dir/bin" "$dir/run"
+    sed -e "s|/run/|$dir/run/|g" -e "s|/dev/kmsg|$dir/kmsg|g" "$hook" >"$dir/hook"
+    cat >"$dir/bin/blkid" <<'STUB'
+#!/bin/sh
+[ -z "$FAKE_DEVICES" ] || printf '%s\n' $FAKE_DEVICES
+STUB
+    cat >"$dir/bin/cryptsetup" <<'STUB'
+#!/bin/sh
+echo "$1" >>"$FAKE_LOG"
+case "$1" in
+    open) [ "$(cat)" = "right passphrase" ] ;;
+esac
+STUB
+    cat >"$dir/bin/mount" <<'STUB'
+#!/bin/sh
+for top; do :; done
+for sub in $FAKE_SUBVOLS; do mkdir -p "$top/$sub"; done
+STUB
+    cat >"$dir/bin/umount" <<'STUB'
+#!/bin/sh
+rm -rf "$1"/@*
+STUB
+    printf '#!/bin/sh\n' >"$dir/bin/modprobe"
+    chmod +x "$dir/bin"/*
+    cat >"$dir/driver" <<'DRIVER'
+getarg() {
+    case "$1" in
+        hz_persist) printf '%s' "$FAKE_PARAM" ;;
+        rootdelay) printf 0 ;;
+    esac
+}
+cow_device="" cow_flags=defaults cow_persistent=$FAKE_COW
+. "$FAKE_DIR/hook"
+run_hook >"$FAKE_DIR/out" 2>&1
+echo "$cow_device|$cow_flags|$cow_persistent"
+DRIVER
+    # bash stands in for busybox ash, which also supports read -s.
+    env FAKE_DIR="$dir" FAKE_LOG="$dir/log" FAKE_PARAM="$1" FAKE_COW="$2" \
+        FAKE_DEVICES="$3" FAKE_SUBVOLS="$4" PATH="$dir/bin:$PATH" \
+        bash --posix "$dir/driver" <<<"$5"
+}
+
+check_hook() {
+    local out all='@cow @home @vault' run=$tmpdir/hook/run
+    local stateless='|defaults|N' persistent='/dev/mapper/hzpersist|subvol=@cow,noatime|P'
+
+    out=$(run_hook_case "" N /dev/x1 "$all" "right passphrase")
+    [ "$out" = "$stateless" ] || fail "hook changed a stateless boot: $out"
+    [ -z "$(ls -A "$run")$(cat "$tmpdir/hook/log" 2>/dev/null)" ] || fail "hook acted on a stateless boot"
+
+    out=$(run_hook_case 1 P /dev/x1 "$all @journal" "right passphrase")
+    [ "$out" = "$persistent" ] || fail "hook did not select the companion cow: $out"
+    [ -e "$run/hz-persist/active" ] || fail "hook left no active marker"
+    grep -qx 'Storage=persistent' "$run/systemd/journald.conf.d/zz-hz-persist.conf" \
+        || fail "hook did not enable the persistent journal"
+
+    out=$(run_hook_case 1 P /dev/x1 "$all" "right passphrase")
+    [ "$out" = "$persistent" ] || fail "hook needs the optional journal subvolume"
+    [ ! -e "$run/systemd" ] || fail "persistent journal without its subvolume"
+
+    out=$(run_hook_case 1 P /dev/x1 "$all" $'wrong\nright passphrase')
+    [ "$out" = "$persistent" ] || fail "hook does not allow a second attempt"
+
+    assert_fallback "no HZPERSIST volume" "" "$all" "right passphrase"
+    assert_fallback "several HZPERSIST" "/dev/x1 /dev/y1" "$all" "right passphrase"
+    assert_fallback "not unlocked" /dev/x1 "$all" ""
+    assert_fallback "not unlocked" /dev/x1 "$all" $'a\nb\nc\nright passphrase'
+    assert_fallback "incomplete" /dev/x1 "@cow @home" "right passphrase"
+    grep -qx close "$tmpdir/hook/log" || fail "an incomplete volume stays open"
+    pass "initramfs hook: inactive, unlock, retry, five stateless fallbacks"
+}
+
+assert_fallback() {
+    local out reason=$1
+    shift
+    out=$(run_hook_case 1 P "$@")
+    [ "$out" = '|defaults|N' ] || fail "no stateless fallback for '$reason': $out"
+    [ ! -e "$tmpdir/hook/run/hz-persist/active" ] || fail "active marker after '$reason'"
+    grep -q "$reason" "$tmpdir/hook/run/hz-persist/fallback" || fail "no reason '$reason'"
+}
+
+check_generator() {
+    local dir=$tmpdir/generator unit
+    mkdir -p "$dir/run/hz-persist" "$dir/off" "$dir/on"
+    sed "s|^run=.*|run=$dir/run/hz-persist|" "$generator" >"$dir/generator"
+    sh "$dir/generator" "$dir/off"
+    [ -z "$(ls -A "$dir/off")" ] || fail "generator emits units on a stateless boot"
+    : >"$dir/run/hz-persist/active"
+    sh "$dir/generator" "$dir/on"
+    for unit in home.mount vault.mount; do
+        [ -e "$dir/on/local-fs.target.wants/$unit" ] || fail "generator does not enable $unit"
+    done
+    [ ! -e "$dir/on/var-log-journal.mount" ] || fail "journal mount without its subvolume"
+    : >"$dir/run/hz-persist/journal"
+    sh "$dir/generator" "$dir/on"
+    grep -qx 'Where=/var/log/journal' "$dir/on/var-log-journal.mount" || fail "no journal mount"
+    pass "mount generator: silent when stateless, home, vault and journal otherwise"
+}
+
+check_live() {
+    local image=$tmpdir/companion.img key=$tmpdir/key bad=$tmpdir/bad mnt=$tmpdir/mnt
+    local loop uuid mode marker="companion-plaintext-marker-$$"
+    export HZ_PERSIST_MAPPER=hzpersist-test-$$ HZ_PERSIST_RUN_DIR=$tmpdir/state
+    export HZ_PERSIST_VAULT_DIR=$tmpdir/vault
+    local mapped=/dev/mapper/$HZ_PERSIST_MAPPER
+
+    live_cleanup() {
+        exec 9>&- || true
+        "$ctl" close >/dev/null 2>&1 || true
+        if mountpoint -q "$tmpdir/plain"; then umount "$tmpdir/plain" || true; fi
+        losetup -nO NAME,BACK-FILE | awk -v d="$tmpdir/" 'index($2, d) == 1 { print $1 }' \
+            | xargs -r -n1 losetup -d || true
+    }
+
+    assert_released() {
+        [ ! -e "$mapped" ] || fail "$1 leaves the volume open"
+        [ -z "$(losetup -j "$image")" ] || fail "$1 leaves the image attached"
+    }
+
+    printf 'correct horse battery\n' >"$key"
+    printf 'wrong horse battery\n' >"$bad"
+    printf 'short\n' >"$tmpdir/short"
+
+    expect_fail 'at least 8' "$ctl" init --image "$image" --size 1G --passphrase-file "$tmpdir/short"
+    [ ! -e "$image" ] || fail "a failed init leaves its image"
+    "$init_wrapper" --image "$image" --size 1G --passphrase-file "$key" >/dev/null
+    [ "$(stat -c %a "$image")" = 600 ] || fail "image is readable by others"
+    [ -z "$(losetup -j "$image")" ] || fail "init leaves the image attached"
+
+    loop=$(losetup --find --show --partscan "$image")
+    udevadm settle 2>/dev/null || sleep 1
+    [ "$(blkid -p -s PTTYPE -o value "$loop")" = gpt ] || fail "no GPT"
+    [ "$(blkid -p -s PART_ENTRY_NAME -o value "${loop}p1")" = HZPERSIST ] || fail "no GPT partition label"
+    cryptsetup isLuks --type luks2 "${loop}p1" || fail "not LUKS2"
+    cryptsetup luksDump "${loop}p1" >"$tmpdir/dump"
+    grep -Eq '^Label:[[:space:]]+HZPERSIST$' "$tmpdir/dump" || fail "no LUKS2 label"
+    grep -Eq 'PBKDF:[[:space:]]+argon2id' "$tmpdir/dump" || fail "keyslot is not argon2id"
+    grep -Eq 'Cipher:[[:space:]]+aes-xts-plain64' "$tmpdir/dump" || fail "unexpected cipher"
+    uuid=$(cryptsetup luksUUID "${loop}p1")
+    expect_fail 'already attached' "$ctl" open --image "$image" --passphrase-file "$key"
+    losetup -d "$loop"
+    pass "live: GPT label, LUKS2, argon2id, aes-xts"
+
+    grep -q 'already provisioned' <<<"$("$ctl" init --image "$image" --passphrase-file "$key")" \
+        || fail "a second init is not a no-op"
+    expect_fail 'no terminal to confirm' "$ctl" init --image "$image" --reformat --passphrase-file "$key"
+    expect_fail 'does not match' "$ctl" init --image "$image" --reformat --confirm /other --passphrase-file "$key"
+    loop=$(losetup --find --show --partscan "$image")
+    udevadm settle 2>/dev/null || sleep 1
+    [ "$(cryptsetup luksUUID "${loop}p1")" = "$uuid" ] || fail "a refused init changed the volume"
+    losetup -d "$loop"
+
+    truncate -s 600M "$tmpdir/plain.img"
+    mkfs.ext4 -q "$tmpdir/plain.img"
+    mkdir "$tmpdir/plain"
+    loop=$(losetup --find --show "$tmpdir/plain.img")
+    mount "$loop" "$tmpdir/plain"
+    expect_fail 'mounted or used as swap' "$ctl" init --device "$loop" --confirm "$loop" --passphrase-file "$key"
+    umount "$tmpdir/plain"
+    expect_fail 'without partition scanning' "$ctl" init --device "$loop" --confirm "$loop" --passphrase-file "$key"
+    losetup -d "$loop"
+    loop=$(losetup --find --show --partscan "$tmpdir/plain.img")
+    mkdir "$tmpdir/iso-bin"
+    printf '#!/bin/sh\necho iso9660\n' >"$tmpdir/iso-bin/blkid"
+    chmod +x "$tmpdir/iso-bin/blkid"
+    expect_fail 'live ISO' env PATH="$tmpdir/iso-bin:$PATH" "$ctl" init --device "$loop" --confirm "$loop" --passphrase-file "$key"
+    losetup -d "$loop"
+    expect_fail 'not a block device' "$ctl" init --device "$tmpdir/key" --confirm x
+    pass "live: idempotent init, refuses unconfirmed, mounted and live-ISO targets"
+
+    expect_fail 'could not unlock' "$ctl" open --image "$image" --passphrase-file "$bad"
+    assert_released "a failed unlock"
+    "$ctl" open --image "$image" --root "$mnt" --passphrase-file "$key" >/dev/null
+    for mode in cow:700 home:755 vault:700; do
+        [ "$(stat -c %a "$mnt/${mode%:*}")" = "${mode#*:}" ] || fail "wrong mode on ${mode%:*}"
+        [ "$(findmnt -nro FSROOT -M "$mnt/${mode%:*}")" = "/@${mode%:*}" ] || fail "wrong subvolume"
+        printf '%s %s\n' "$marker" "${mode%:*}" >"$mnt/${mode%:*}/file"
+    done
+    grep -q 'path @journal$' <<<"$(btrfs subvolume list "$mnt/cow")" || fail "no @journal subvolume"
+    chmod 0777 "$mnt/vault"
+    "$ctl" close >/dev/null
+    assert_released close
+    if grep -qaF "$marker" "$image"; then fail "plaintext in the image"; fi
+    # Boot runs this code before /tmp is mounted, so it must not need /tmp.
+    TMPDIR=/nonexistent "$ctl" open --image "$image" --root "$mnt" --passphrase-file "$key" >/dev/null
+    for mode in cow home vault; do
+        [ "$(<"$mnt/$mode/file")" = "$marker $mode" ] || fail "$mode lost its file"
+    done
+    [ "$(stat -c %a "$mnt/vault")" = 700 ] || fail "open does not repair the vault mode"
+    "$ctl" close >/dev/null
+    pass "live: cow, home and vault keep files across close and reopen"
+
+    [ "$("$ctl" vault status)" = locked ] || fail "vault is not locked at first"
+    expect_fail 'could not unlock' "$ctl" vault unlock --image "$image" --passphrase-file "$bad"
+    "$ctl" vault unlock --image "$image" --passphrase-file "$key" >/dev/null
+    [ "$("$ctl" vault status)" = unlocked ] || fail "vault did not unlock"
+    [ "$(stat -c %a "$HZ_PERSIST_VAULT_DIR")" = 700 ] || fail "vault mode is not 0700"
+    [ "$(<"$HZ_PERSIST_VAULT_DIR/file")" = "$marker vault" ] || fail "vault lost its file"
+    exec 9<"$HZ_PERSIST_VAULT_DIR/file"
+    expect_fail 'busy' "$ctl" vault lock
+    [ "$("$ctl" vault status)" = unlocked ] || fail "a busy vault reports locked"
+    exec 9<&-
+    [ "$("$ctl" vault lock)" = 'vault locked' ] || fail "vault did not lock"
+    assert_released "vault lock"
+    [ ! -e "$HZ_PERSIST_VAULT_DIR/file" ] || fail "locked vault is readable"
+    pass "live: vault unlock, wrong passphrase, busy lock, lock"
+
+    "$ctl" init --image "$image" --reformat --no-journal --confirm "$image" --passphrase-file "$key" >/dev/null
+    "$ctl" open --image "$image" --root "$mnt" --passphrase-file "$key" >/dev/null
+    [ ! -e "$mnt/home/file" ] || fail "reformat kept old files"
+    if grep -q journal <<<"$(btrfs subvolume list "$mnt/cow")"; then fail "--no-journal is ignored"; fi
+    "$ctl" close >/dev/null
+    pass "live: confirmed reformat, --no-journal"
+}
+
+check_syntax
+check_boot_entries
+check_wiring
+check_hook
+check_generator
+if [ "$live" -eq 1 ]; then
+    [ "$(id -u)" -eq 0 ] || fail "--live needs root"
+    check_live
+else
+    printf 'skip: volume tests; run them as root with --live (make persist-check)\n'
+fi
+printf 'ok\n'
