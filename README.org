@@ -276,6 +276,8 @@ The TPM2 releases the key only while these PCRs keep their values:
   three travel together.
 - BIOS boot does not measure the kernel or the initramfs. Use a PIN there.
 - The PIN prompt uses the US keymap, like the passphrase prompt.
+- Wrong PINs count toward the TPM2's own lockout. While the TPM2 is locked out,
+  the hook reports it and asks for the passphrase.
 
 ** Limits
 - One volume key protects the whole volume. In a persistent session the key
