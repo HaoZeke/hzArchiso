@@ -1,0 +1,42 @@
+#!/bin/sh
+# Emits the companion mounts only after the initramfs unlocked the volume.
+#
+# Static mount units would pull in the missing device on a stateless boot and
+# stall it, because systemd checks conditions only after dependencies.
+set -eu
+
+out=$1
+run=/run/hz-persist
+[ -e "$run/active" ] || exit 0
+
+wants=$out/local-fs.target.wants
+mkdir -p "$wants"
+
+# The initramfs opened the device already, so only udev replay can delay it.
+mkdir -p "$out/dev-mapper-hzpersist.device.d"
+printf '[Unit]\nJobRunningTimeoutSec=10min\n' \
+    >"$out/dev-mapper-hzpersist.device.d/50-hz-persist.conf"
+
+emit() {
+    unit=$1 where=$2 subvol=$3 options=$4
+    cat >"$out/$unit" <<UNIT
+[Unit]
+Description=Encrypted companion $subvol
+Requires=hz-persist-prepare.service
+After=hz-persist-prepare.service
+
+[Mount]
+What=/dev/mapper/hzpersist
+Where=$where
+Type=btrfs
+Options=subvol=$subvol,noatime,$options
+UNIT
+    # Only wanted: a failed mount leaves the live system usable.
+    ln -sf "../$unit" "$wants/$unit"
+}
+
+emit home.mount /home @home nodev,nosuid
+emit vault.mount /vault @vault nodev,nosuid
+if [ -e "$run/journal" ]; then
+    emit var-log-journal.mount /var/log/journal @journal nodev,nosuid,noexec
+fi
