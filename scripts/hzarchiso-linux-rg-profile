@@ -1,0 +1,76 @@
+#!/usr/bin/env bash
+# Write a copy of the archiso profile that also ships and boots linux-rg.
+#
+# Usage: hzarchiso-linux-rg-profile PROFILE PACKAGE_DIR DEST
+#
+# PACKAGE_DIR holds linux-rg-VERSION-ARCH.pkg.tar*; a pacman repository
+# directory works too. The newest version is used, and linux-rg-headers of
+# the same version is added when it is there. The checked-in profile is not
+# changed, so a build without linux-rg packages never sees any of this.
+set -euo pipefail
+
+fail() {
+    printf 'FAIL: %s\n' "$*" >&2
+    exit 1
+}
+
+[ "$#" -eq 3 ] || fail "usage: ${0##*/} PROFILE PACKAGE_DIR DEST"
+profile=$1
+package_dir=$2
+dest=$3
+repo_root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+overlay="$repo_root/overlays/linux-rg"
+
+[ -f "$profile/profiledef.sh" ] || fail "not an archiso profile: $profile"
+[ -d "$package_dir" ] || fail "missing linux-rg package directory: $package_dir"
+[ ! -e "$dest" ] || fail "destination already exists: $dest"
+command -v repo-add >/dev/null 2>&1 || fail "repo-add is required"
+
+# The version starts with a digit, so linux-rg does not match linux-rg-headers.
+kernel=$(
+    find -L "$package_dir" -maxdepth 1 -type f \
+        \( -name 'linux-rg-[0-9]*-x86_64.pkg.tar' -o -name 'linux-rg-[0-9]*-x86_64.pkg.tar.*' \) \
+        ! -name '*.sig' | sort -V | tail -n 1
+)
+[ -n "$kernel" ] || fail "no linux-rg package in $package_dir"
+version=${kernel##*/linux-rg-}
+version=${version%-x86_64.pkg.tar*}
+headers=$(
+    find -L "$package_dir" -maxdepth 1 -type f \
+        \( -name "linux-rg-headers-${version}-x86_64.pkg.tar" -o -name "linux-rg-headers-${version}-x86_64.pkg.tar.*" \) \
+        ! -name '*.sig' | head -n 1
+)
+
+mkdir -p "$dest"
+dest=$(cd -- "$dest" && pwd)
+cp -a -- "$profile/." "$dest/"
+cp -a -- "$overlay/." "$dest/"
+
+repo="$dest/linux-rg-repo"
+mkdir "$repo"
+packages=(linux-rg)
+cp -L -- "$kernel" "$repo/"
+if [ -n "$headers" ]; then
+    packages+=(linux-rg-headers)
+    cp -L -- "$headers" "$repo/"
+else
+    printf 'note: no linux-rg-headers %s, so DKMS modules are not built for linux-rg\n' "$version" >&2
+fi
+repo-add -q "$repo/hzlinuxrg.db.tar.gz" "$repo"/linux-rg-*.pkg.tar* >/dev/null
+chmod -R a+rX "$dest"
+
+printf '%s\n' '' '# Optional live kernel' "${packages[@]}" >>"$dest/packages.x86_64"
+
+# pacman takes a package from the first repository that has it.
+section=$(printf '[hzlinuxrg]\nSigLevel = Optional TrustAll\nServer = file://%s' "$repo")
+awk -v section="$section" '
+    !done && /^[[:space:]]*\[/ && !/^[[:space:]]*\[options\]/ { print section "\n"; done = 1 }
+    { print }
+    END { if (!done) print "\n" section }
+' "$profile/pacman.conf" >"$dest/pacman.conf"
+
+sed -i '/^INCLUDE archiso_sys-linux\.cfg$/a\
+\
+INCLUDE archiso_sys-linux-rg.cfg' "$dest/syslinux/archiso_sys.cfg"
+
+printf '%s\n' "$version"

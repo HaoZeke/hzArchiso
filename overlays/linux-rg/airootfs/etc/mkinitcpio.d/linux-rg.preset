@@ -1,0 +1,8 @@
+# mkinitcpio preset file for the optional 'linux-rg' live kernel
+
+PRESETS=('archiso')
+
+ALL_kver='/boot/vmlinuz-linux-rg'
+ALL_config='/etc/mkinitcpio.conf'
+
+archiso_image="/boot/initramfs-linux-rg.img"

@@ -37,6 +37,13 @@ file_permissions=(
 EOF
     printf '#!/usr/bin/env bash\n' >"$profile/airootfs/usr/local/bin/hz-install"
     chmod +x "$profile/airootfs/usr/local/bin/hz-install"
+    mkdir -p "$profile/efiboot/loader/entries" "$profile/syslinux"
+    printf 'default 01-archiso-x86_64-linux.conf\n' >"$profile/efiboot/loader/loader.conf"
+    printf 'linux    /%%INSTALL_DIR%%/boot/x86_64/vmlinuz-linux\n' \
+        >"$profile/efiboot/loader/entries/01-archiso-x86_64-linux.conf"
+    printf 'DEFAULT arch64\nINCLUDE archiso_sys-linux.cfg\n' >"$profile/syslinux/archiso_sys.cfg"
+    printf 'LABEL arch64\nLINUX /%%INSTALL_DIR%%/boot/x86_64/vmlinuz-linux\n' \
+        >"$profile/syslinux/archiso_sys-linux.cfg"
 }
 
 assert_passes() {
@@ -111,5 +118,26 @@ missing_perm="$tmpdir/missing-perm"
 make_profile "$missing_perm"
 sed -i '/hz-install/d' "$missing_perm/profiledef.sh"
 assert_fails "$missing_perm" 'missing file_permissions'
+
+rg_default="$tmpdir/rg-default"
+make_profile "$rg_default"
+sed -i 's/vmlinuz-linux$/vmlinuz-linux-rg/' "$rg_default/efiboot/loader/entries/01-archiso-x86_64-linux.conf"
+assert_fails "$rg_default" 'systemd-boot default entry does not boot stock linux'
+
+rg_bios_default="$tmpdir/rg-bios-default"
+make_profile "$rg_bios_default"
+sed -i 's/vmlinuz-linux$/vmlinuz-linux-rg/' "$rg_bios_default/syslinux/archiso_sys-linux.cfg"
+assert_fails "$rg_bios_default" 'syslinux default entry does not boot stock linux'
+
+rg_entry_only="$tmpdir/rg-entry-only"
+make_profile "$rg_entry_only"
+printf 'linux /vmlinuz-linux-rg\n' >"$rg_entry_only/efiboot/loader/entries/04-archiso-x86_64-linux-rg.conf"
+assert_fails "$rg_entry_only" 'linux-rg boot entry without the linux-rg package'
+
+rg_package_only="$tmpdir/rg-package-only"
+make_profile "$rg_package_only"
+printf 'linux-rg\n' >>"$rg_package_only/packages.x86_64"
+assert_fails "$rg_package_only" 'missing hzlinuxrg repository'
+assert_fails "$rg_package_only" 'linux-rg is not booted by'
 
 printf 'ok\n'

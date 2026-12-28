@@ -1,0 +1,48 @@
+#!/usr/bin/env bash
+# Run mkarchiso, with linux-rg as an optional second live kernel.
+#
+# Usage: hzarchiso-mkarchiso PROFILE WORK_DIR OUT_DIR
+#
+#   HZARCHISO_LINUX_RG_DIR   directory or pacman repository with linux-rg
+#                            packages. It must hold one when it is set.
+#   HZARCHISO_PREBUILT_DIR   used in its place when that is unset and this
+#                            directory holds a linux-rg package. An empty
+#                            HZARCHISO_LINUX_RG_DIR turns this off.
+#
+# Without linux-rg packages the profile is built as it is.
+set -euo pipefail
+
+fail() {
+    printf 'FAIL: %s\n' "$*" >&2
+    exit 1
+}
+
+[ "$#" -eq 3 ] || fail "usage: ${0##*/} PROFILE WORK_DIR OUT_DIR"
+profile=$1
+work_dir=$2
+out_dir=$3
+script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+
+linux_rg_dir=${HZARCHISO_LINUX_RG_DIR:-}
+if [ -z "${HZARCHISO_LINUX_RG_DIR+set}" ] && [ -n "${HZARCHISO_PREBUILT_DIR:-}" ] \
+    && compgen -G "${HZARCHISO_PREBUILT_DIR}/linux-rg-[0-9]*-x86_64.pkg.tar*" >/dev/null; then
+    linux_rg_dir=$HZARCHISO_PREBUILT_DIR
+fi
+
+if [ -n "$linux_rg_dir" ]; then
+    staging=$(mktemp -d)
+    trap 'rm -rf -- "$staging"' EXIT
+    # The pacman download user has to reach the repository inside.
+    chmod 0755 "$staging"
+    version=$("$script_dir/hzarchiso-linux-rg-profile" "$profile" "$linux_rg_dir" "$staging/profile")
+    "$script_dir/hzarchiso-profile-check" "$staging/profile"
+    profile="$staging/profile"
+    # mkarchiso skips steps that a work directory has already finished, so a
+    # stock build and a linux-rg build must not share one.
+    work_dir="$work_dir/linux-rg-$version"
+    printf '==> live kernels: linux (default), linux-rg %s\n' "$version"
+else
+    printf '==> live kernel: linux\n'
+fi
+
+sudo mkarchiso -v -w "$work_dir" -o "$out_dir" "$profile"
