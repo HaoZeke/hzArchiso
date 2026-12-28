@@ -256,9 +256,9 @@ hz-persist-ctl close
 Measured on 2026-12-28 in QEMU without KVM, on an ISO built from this profile
 with a reduced package set:
 
-- ~scripts/hz-persist-selftest --live~ passes as root on the live ISO. It
+- ~scripts/hz-persist-selftest --live~ (~make persist-check~) runs as root. It
   provisions a loopback image and checks LUKS2, argon2id, the subvolumes, files
-  after close and reopen, and vault lock and unlock (~make persist-check~).
+  after close and reopen, and vault lock and unlock.
 - Persistent entry, volume on a second USB disk: a wrong passphrase is refused.
   Files in ~/etc~, ~/home~, ~/vault~ and the journal survive a reboot.
 - Persistent entry, volume on the third partition of the live stick: all four
@@ -266,7 +266,6 @@ with a reduced package set:
 - Persistent entry with an empty passphrase or no volume: a stateless session
   with no failed units.
 - Default entry: tmpfs overlay, no companion mounts, no persistent journal.
-- The initramfs grows from 69.2 to 70.8 MB.
 
 Not tested: real USB hardware and the full package set. The systemd-boot and
 syslinux menus were rendered; the GRUB menu was only syntax-checked.

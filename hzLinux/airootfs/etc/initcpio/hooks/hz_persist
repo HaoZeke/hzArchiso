@@ -60,6 +60,21 @@ _hz_persist_probe() {
     return "$rc"
 }
 
+# Prints the containers once no new one appears. A second volume can show up
+# a moment after the first, because USB storage waits before it scans a disk.
+_hz_persist_settle() {
+    local found="$1" again quiet=0 try
+    for try in 1 2 3 4 5 6; do
+        sleep 1
+        if command -v udevadm >/dev/null 2>&1; then udevadm settle --timeout=5; fi
+        again="$(_hz_persist_find)"
+        if [ "$again" = "$found" ]; then quiet=$((quiet + 1)); else quiet=0; fi
+        found="$again"
+        [ "$quiet" -lt 2 ] || break
+    done
+    echo "$found"
+}
+
 _hz_persist_open() {
     local wait found
     modprobe -a -q dm-crypt btrfs
@@ -71,6 +86,7 @@ _hz_persist_open() {
         wait=$((wait - 1))
         sleep 1
     done
+    if [ -n "$found" ]; then found="$(_hz_persist_settle "$found" 2>/dev/null)"; fi
     # shellcheck disable=SC2086
     set -- $found
     case "$#" in
