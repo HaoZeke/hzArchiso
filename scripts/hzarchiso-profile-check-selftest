@@ -10,7 +10,7 @@ fail() {
 }
 
 make_profile() {
-    local profile="$1"
+    local profile="$1" file
     mkdir -p "$profile/airootfs/usr/local/bin"
     cat >"$profile/packages.x86_64" <<'EOF'
 base
@@ -49,6 +49,10 @@ EOF
     cp "$repo_root/hzLinux/airootfs/usr/local/share/hzarchiso/nftables.conf" \
         "$profile/airootfs/usr/local/share/hzarchiso/nftables.conf"
     cp "$repo_root/hzLinux/airootfs/etc/nftables.conf" "$profile/airootfs/etc/nftables.conf"
+    for file in etc/shadow etc/ssh/sshd_config etc/greetd/config.toml \
+        etc/systemd/system/getty@.service.d/autologin.conf; do
+        install -Dm644 "$repo_root/hzLinux/airootfs/$file" "$profile/airootfs/$file"
+    done
     printf 'systemctl enable nftables.service\n' >"$profile/airootfs/root/customize_airootfs.sh"
 }
 
@@ -143,6 +147,47 @@ make_profile "$firewall_off"
 sed -i '/nftables/d' "$firewall_off/airootfs/root/customize_airootfs.sh" "$firewall_off/packages.x86_64"
 assert_fails "$firewall_off" 'missing live firewall package'
 assert_fails "$firewall_off" 'nftables.service is not enabled'
+
+# shellcheck disable=SC2016
+for entry in 'root::14871::::::' 'root:$6$salt$hash:14871::::::'; do
+    open_account="$tmpdir/open-account"
+    rm -rf "$open_account"
+    make_profile "$open_account"
+    printf '%s\n' "$entry" >"$open_account/airootfs/etc/shadow"
+    assert_fails "$open_account" 'live account is not locked: root'
+done
+
+# shellcheck disable=SC2016
+for line in 'printf "%s\n%s\n" "$USER" "$USER" | passwd "$USER"' 'echo a:b | chpasswd' \
+    'useradd -m -p "" live' $'useradd -m \\\n    --password x live'; do
+    set_password="$tmpdir/set-password"
+    rm -rf "$set_password"
+    make_profile "$set_password"
+    printf '%s\n' "$line" >>"$set_password/airootfs/root/customize_airootfs.sh"
+    assert_fails "$set_password" 'customize_airootfs.sh sets a live password'
+done
+
+for change in 's/^PasswordAuthentication no/PasswordAuthentication yes/' \
+    's/^PermitRootLogin .*/PermitRootLogin yes/' '/^KbdInteractiveAuthentication/d' \
+    '1i PermitEmptyPasswords yes'; do
+    ssh_password="$tmpdir/ssh-password"
+    rm -rf "$ssh_password"
+    make_profile "$ssh_password"
+    sed -i "$change" "$ssh_password/airootfs/etc/ssh/sshd_config"
+    assert_fails "$ssh_password" 'live sshd_config must set once'
+done
+
+ssh_match="$tmpdir/ssh-match"
+make_profile "$ssh_match"
+printf 'Match all\n    PasswordAuthentication no\n' >>"$ssh_match/airootfs/etc/ssh/sshd_config"
+assert_fails "$ssh_match" 'Include or Match line'
+
+no_autologin="$tmpdir/no-autologin"
+make_profile "$no_autologin"
+rm "$no_autologin/airootfs/etc/systemd/system/getty@.service.d/autologin.conf"
+sed -i '/initial_session/d' "$no_autologin/airootfs/etc/greetd/config.toml"
+assert_fails "$no_autologin" 'consoles do not log in by themselves'
+assert_fails "$no_autologin" 'greeter does not log in by itself'
 
 rg_default="$tmpdir/rg-default"
 make_profile "$rg_default"

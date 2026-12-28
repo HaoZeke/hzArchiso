@@ -73,6 +73,39 @@ check_live_firewall() {
         || fail "nftables.service is not enabled in the live session"
 }
 
+# The image is public, so no account in it may have a password that works.
+check_live_credentials() {
+    local airootfs="$profile/airootfs"
+    local customize="$airootfs/root/customize_airootfs.sh"
+    local sshd="$airootfs/etc/ssh/sshd_config"
+    local setting user
+
+    if [ ! -f "$airootfs/etc/shadow" ]; then
+        fail "missing required file: $airootfs/etc/shadow"
+    else
+        while IFS=: read -r user _; do
+            fail "live account is not locked: $user"
+        done < <(awk -F: '$1 != "" && $2 !~ /^[!*]/' "$airootfs/etc/shadow")
+    fi
+    if sed -e ':a' -e '/\\$/N; s/\\\n//; ta' "$customize" 2>/dev/null | grep -v '^[[:space:]]*#' \
+        | grep -Eq '(^|[|;&[:space:]])(chpasswd|passwd)([[:space:]]|$)|user(add|mod)[[:space:]](.*[[:space:]])?(-p|--password)([[:space:]=]|$)'; then
+        fail "customize_airootfs.sh sets a live password"
+    fi
+    # sshd uses the first value of a keyword, and a Match block can change it.
+    for setting in 'PasswordAuthentication no' 'KbdInteractiveAuthentication no' \
+        'PermitEmptyPasswords no' 'PermitRootLogin prohibit-password'; do
+        [ "$(awk -v key="${setting% *}" 'tolower($1) == tolower(key) { print $2 }' "$sshd" 2>/dev/null)" = "${setting#* }" ] \
+            || fail "live sshd_config must set once: $setting"
+    done
+    if grep -Eiq '^[[:space:]]*(Include|Match)[[:space:]]' "$sshd" 2>/dev/null; then
+        fail "live sshd_config has an Include or Match line"
+    fi
+    grep -q -- '--autologin' "$airootfs/etc/systemd/system/getty@.service.d/autologin.conf" 2>/dev/null \
+        || fail "the live consoles do not log in by themselves"
+    grep -qx '\[initial_session\]' "$airootfs/etc/greetd/config.toml" 2>/dev/null \
+        || fail "the live greeter does not log in by itself"
+}
+
 require_file "$profile/packages.x86_64"
 require_file "$profile/pacman.conf"
 require_file "$profile/profiledef.sh"
@@ -185,6 +218,7 @@ if [ "$failures" -eq 0 ]; then
 
     check_boot_kernels
     check_live_firewall
+    check_live_credentials
 
     if [ -d "$profile/airootfs" ]; then
         while IFS= read -r executable; do
