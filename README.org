@@ -183,6 +183,79 @@ runs on the booted system, after the age identity is in place:
 chezmoi init --apply HaoZeke --branch chezmoi
 #+end_src
 
+* Companion persistence
+The default boot entry stays stateless: writes go to RAM and are gone after a
+reboot. The ~Persistent Companion, LUKS2~ entry keeps them on one encrypted
+volume with the GPT partition label ~HZPERSIST~:
+
+| Subvolume | Mounted at | Holds |
+| ~@cow~ | overlay upper layer of ~/~ | packages, ~/etc~, ~/root~ |
+| ~@home~ | ~/home~ | user files, seeded from the image on first boot |
+| ~@vault~ | ~/vault~, mode ~0700~ | personal vault |
+| ~@journal~ | ~/var/log/journal~ | logs, unless created with ~--no-journal~ |
+
+Create the volume from a live session or from a checkout
+(~scripts/hz-persist-init~ takes the same options). It asks for the exact target
+path and a passphrase:
+
+#+begin_src bash
+hz-persist-ctl init --device /dev/sdX          # second stick, repartitioned
+hz-persist-ctl init --device /dev/sdX3         # existing partition only
+hz-persist-ctl init --image companion.img --size 8G
+#+end_src
+
+To use the free space of the live stick itself, add a partition first. The ISO
+has an MBR table, so boot finds that partition by its LUKS2 label:
+
+#+begin_src bash
+echo 'type=e8' | sudo sfdisk --append --force --no-reread /dev/sdX
+sudo partx -u /dev/sdX
+sudo hz-persist-ctl init --device /dev/sdX3
+#+end_src
+
+Then pick the persistent entry at boot and type the passphrase. An empty
+passphrase, three wrong ones, a missing volume, or two attached volumes with
+the label start a stateless session; ~hz-persist-ctl status~ gives the reason.
+
+#+begin_src bash
+hz-persist-ctl vault lock      # unmount /vault
+hz-persist-ctl vault unlock    # asks for the passphrase again
+hz-persist-ctl open            # stateless session: mount below /run/hz-persist/mnt
+hz-persist-ctl close
+#+end_src
+
+** Limits
+- One passphrase protects the whole volume. In a persistent session the key
+  stays in memory for ~@cow~, so ~vault lock~ only unmounts the vault and root
+  can mount it again. In a stateless session ~vault lock~ closes the volume.
+- The boot prompt uses the US keymap. ~init~ accepts only printable ASCII.
+- The stick with the kernel and initramfs is not encrypted or verified. Someone
+  who can change it can capture the passphrase.
+- The overlay is stored per ISO label (~HZLIN_YYYYMM~). A new month starts with
+  a fresh system layer and keeps ~/home~ and ~/vault~. After a rebuild within
+  the same month, delete ~persistent_*~ in ~@cow~, because an old overlay on a
+  changed image is undefined.
+- PXE entries stay stateless.
+
+** Verification
+Measured on 2026-12-28 in QEMU without KVM, on an ISO built from this profile
+with a reduced package set:
+
+- ~scripts/hz-persist-selftest --live~ passes as root on the live ISO. It
+  provisions a loopback image and checks LUKS2, argon2id, the subvolumes, files
+  after close and reopen, and vault lock and unlock (~make persist-check~).
+- Persistent entry, volume on a second USB disk: a wrong passphrase is refused.
+  Files in ~/etc~, ~/home~, ~/vault~ and the journal survive a reboot.
+- Persistent entry, volume on the third partition of the live stick: all four
+  subvolumes mount.
+- Persistent entry with an empty passphrase or no volume: a stateless session
+  with no failed units.
+- Default entry: tmpfs overlay, no companion mounts, no persistent journal.
+- The initramfs grows from 69.2 to 70.8 MB.
+
+Not tested: real USB hardware and the full package set. The systemd-boot and
+syslinux menus were rendered; the GRUB menu was only syntax-checked.
+
 * Build Steps
 Build and validation should run on an Arch builder or in an Arch container.
 ~linux-rg~ / ~linux-rg-headers~ are listed in ~aurpkgs.txt~ and are *not* on
