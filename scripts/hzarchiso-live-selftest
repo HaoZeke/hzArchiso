@@ -87,6 +87,68 @@ check_logins() {
     printf 'pass: sshd settings\n'
 }
 
+# Runs the offline copy with stubbed commands. OFFLINE_PASSWD_FAIL selects
+# which passwd account returns an error: all, root, hzlinarch, or empty.
+run_offline_copy() {
+    local script="$airootfs/etc/skel/offlineInst.sh"
+    OFFLINE_PASSWD_LOG=$tmpdir/passwd.log OFFLINE_PASSWD_FAIL=$1 \
+        PATH="$tmpdir/bin:$PATH" bash "$script" >"$tmpdir/offline.out" 2>"$tmpdir/offline.err" \
+        && offline_rc=0 || offline_rc=$?
+}
+
+check_offline_passwords() {
+    local bin=$tmpdir/bin
+    mkdir -p "$bin"
+    cat >"$bin/cp" <<'STUB'
+#!/bin/sh
+exit 0
+STUB
+    cat >"$bin/genfstab" <<'STUB'
+#!/bin/sh
+exit 0
+STUB
+    cat >"$bin/arch-chroot" <<'STUB'
+#!/bin/sh
+shift
+if [ "$1" = passwd ]; then
+    printf '%s\n' "$2" >>"$OFFLINE_PASSWD_LOG"
+    case "$OFFLINE_PASSWD_FAIL" in
+        all | "$2") exit 1 ;;
+    esac
+fi
+exit 0
+STUB
+    chmod +x "$bin"/cp "$bin"/genfstab "$bin"/arch-chroot
+
+    : >"$tmpdir/passwd.log"
+    run_offline_copy all
+    [ "$offline_rc" -ne 0 ] || fail "offlineInst.sh succeeds when passwd fails"
+    grep -q 'passwd for root failed' "$tmpdir/offline.err" \
+        || fail "no error when passwd fails: $(cat "$tmpdir/offline.err")"
+    ! grep -q 'Done, check your fstab!' "$tmpdir/offline.out" "$tmpdir/offline.err" \
+        || fail "Done after a failed passwd"
+    [ "$(cat "$tmpdir/passwd.log")" = root ] \
+        || fail "passwd continued after root failed: $(cat "$tmpdir/passwd.log")"
+
+    : >"$tmpdir/passwd.log"
+    run_offline_copy hzlinarch
+    [ "$offline_rc" -ne 0 ] || fail "offlineInst.sh succeeds when the user passwd fails"
+    grep -q 'passwd for hzlinarch failed' "$tmpdir/offline.err" \
+        || fail "no error when the user passwd fails: $(cat "$tmpdir/offline.err")"
+    ! grep -q 'Done, check your fstab!' "$tmpdir/offline.out" "$tmpdir/offline.err" \
+        || fail "Done after the user passwd failed"
+    printf 'root\nhzlinarch\n' | cmp -s - "$tmpdir/passwd.log" \
+        || fail "password order: $(cat "$tmpdir/passwd.log")"
+
+    : >"$tmpdir/passwd.log"
+    run_offline_copy ''
+    [ "$offline_rc" -eq 0 ] || fail "offlineInst.sh fails when passwd works: $(cat "$tmpdir/offline.err")"
+    grep -qx 'Done, check your fstab!' "$tmpdir/offline.out" \
+        || fail "missing Done: $(cat "$tmpdir/offline.out")"
+    printf 'pass: offline copy stops when passwd fails\n'
+}
+
 check_firewall
 check_logins
+check_offline_passwords
 printf 'ok\n'

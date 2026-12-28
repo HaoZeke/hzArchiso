@@ -23,6 +23,13 @@ pacman-key --populate archlinux
 exit
 EOF
 # The live accounts have no passwords, and the installed system needs them.
-arch-chroot /mnt passwd root
-arch-chroot /mnt passwd hzlinarch
+# A failed passwd leaves that account locked, so do not report success.
+if ! arch-chroot /mnt passwd root; then
+    printf 'offlineInst.sh: passwd for root failed; that account stays locked\n' >&2
+    exit 1
+fi
+if ! arch-chroot /mnt passwd hzlinarch; then
+    printf 'offlineInst.sh: passwd for hzlinarch failed; that account stays locked\n' >&2
+    exit 1
+fi
 echo "Done, check your fstab!"
