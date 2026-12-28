@@ -35,6 +35,7 @@ passphrase=""
 loop=""
 part=""
 top=""
+named=""
 created_image=""
 opened_here=0
 
@@ -77,6 +78,9 @@ Other options:
 init destroys the data on its target. It never touches a target that is
 mounted, used as swap, stacked under another device, or holds a live ISO.
 enroll and unenroll never touch the passphrase, which always keeps working.
+status, enroll and unenroll accept --device or --image for a second volume
+while one is open, because they only touch that LUKS2 header. vault unlock
+refuses a second volume until the open one is closed.
 USAGE
 }
 
@@ -269,23 +273,30 @@ locate_volume() {
     esac
 }
 
+# Sets named to the LUKS container an explicit --device or --image already
+# points at, or empty when --image is not attached. Dies when the target
+# itself is not a block device or a regular file.
+resolve_named_container() {
+    local attached
+    named=""
+    if [ -n "$device" ]; then
+        [ -b "$device" ] || die "not a block device: $device"
+        named=$(find_provisioned "$device")
+    elif [ -n "$image" ]; then
+        [ -f "$image" ] || die "not a regular image file: $image"
+        attached=$(losetup -nO NAME -j "$image" | head -n 1)
+        [ -z "$attached" ] || named=$(find_provisioned "$attached")
+    fi
+}
+
 # Sets part to the container behind the open mapping. An explicit target must
 # name that same container, so no option is silently ignored.
 locate_open_volume() {
-    local wanted=""
     part=$(cryptsetup status "$mapper" | awk '$1 == "device:" { print $2 }')
     [ -b "$part" ] || die "cannot find the device behind $mapped"
-    if [ -n "$device" ]; then
-        [ -b "$device" ] || die "not a block device: $device"
-        wanted=$(find_provisioned "$device")
-    elif [ -n "$image" ]; then
-        [ -f "$image" ] || die "not a regular image file: $image"
-        wanted=$(losetup -nO NAME -j "$image" | head -n 1)
-        [ -z "$wanted" ] || wanted=$(find_provisioned "$wanted")
-    else
-        return 0
-    fi
-    [ "$wanted" = "$(readlink -f -- "$part")" ] \
+    [ -n "$device$image" ] || return 0
+    resolve_named_container
+    [ "$named" = "$(readlink -f -- "$part")" ] \
         || die "another companion volume is open ($part), not $device$image; close it first"
 }
 
@@ -321,8 +332,25 @@ show_tokens() {
         | if length == 0 then "token: none" else .[] end'
 }
 
+# status, enroll and unenroll only touch a LUKS2 header. An explicit target
+# may be a second volume while this session's mapping stays open. With no
+# target, the open volume is the one to use.
 locate_any_volume() {
-    if [ -e "$mapped" ]; then locate_open_volume; else locate_volume; fi
+    local open_part
+    if [ -z "$device$image" ]; then
+        if [ -e "$mapped" ]; then locate_open_volume; else locate_volume; fi
+        return 0
+    fi
+    if [ -e "$mapped" ]; then
+        open_part=$(cryptsetup status "$mapper" | awk '$1 == "device:" { print $2 }')
+        [ -b "$open_part" ] || die "cannot find the device behind $mapped"
+        resolve_named_container
+        if [ -n "$named" ] && [ "$named" = "$(readlink -f -- "$open_part")" ]; then
+            part=$open_part
+            return 0
+        fi
+    fi
+    locate_volume
 }
 
 # --- volume ----------------------------------------------------------------
