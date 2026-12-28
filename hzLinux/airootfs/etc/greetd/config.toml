@@ -1,6 +1,11 @@
 [terminal]
 vt = 1
 
+# The live account has no password, so its first session starts by itself.
+[initial_session]
+command = "sway"
+user = "hzlinarch"
+
 [default_session]
 command = "tuigreet --time --remember --cmd sway"
 user = "greeter"

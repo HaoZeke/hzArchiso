@@ -1,0 +1,6 @@
+// The live account has no password to type. Local sessions only.
+polkit.addRule(function(action, subject) {
+    if (subject.user == "hzlinarch" && subject.local && subject.active) {
+        return polkit.Result.YES;
+    }
+});

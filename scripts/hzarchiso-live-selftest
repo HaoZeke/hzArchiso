@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Checks the live session firewall. The ruleset is loaded in a network
-# namespace of its own when nft and unprivileged namespaces are available.
+# Checks the live session firewall and logins. The ruleset is loaded in a
+# network namespace of its own when nft and unprivileged namespaces are
+# available, and sshd reports its settings when it is installed.
 set -euo pipefail
 
 repo_root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
@@ -48,5 +49,44 @@ check_firewall() {
     printf 'pass: firewall ruleset\n'
 }
 
+check_logins() {
+    local customize="$airootfs/root/customize_airootfs.sh" user sshd got unit
+    user=$(sed -n 's/^USER=//p' "$customize")
+    for unit in etc/greetd/config.toml etc/systemd/system/getty@.service.d/autologin.conf \
+        etc/sudoers.d/hz-live etc/polkit-1/rules.d/49-hz-live.rules; do
+        grep -qw -- "$user" "$airootfs/$unit" || fail "$unit does not name the live account"
+    done
+    # A locked root needs this for a shell in emergency and rescue mode.
+    for unit in emergency rescue; do
+        grep -qx 'Environment=SYSTEMD_SULOGIN_FORCE=1' "$airootfs/etc/systemd/system/$unit.service.d/sulogin.conf" \
+            || fail "$unit mode has no shell"
+    done
+    # An offline copy of the live system must not keep the open logins.
+    for unit in getty@ serial-getty@ hz-live initial_session 'passwd root' "passwd $user"; do
+        grep -qF -- "$unit" "$airootfs/etc/skel/offlineInst.sh" \
+            || fail "offlineInst.sh does not handle: $unit"
+    done
+    if command -v visudo >/dev/null 2>&1; then
+        visudo -cqf "$airootfs/etc/sudoers.d/hz-live" || fail "sudo rejects the live rule"
+    fi
+    printf 'pass: live logins\n'
+
+    sshd=$(PATH="$PATH:/usr/sbin" command -v sshd || true)
+    if [ -z "$sshd" ] || ! command -v ssh-keygen >/dev/null 2>&1; then
+        printf 'skip: sshd settings; they need sshd\n'
+        return
+    fi
+    ssh-keygen -q -t ed25519 -N '' -f "$tmpdir/hostkey"
+    got=$("$sshd" -T -f "$airootfs/etc/ssh/sshd_config" -h "$tmpdir/hostkey" 2>"$tmpdir/sshd.log") \
+        || fail "sshd rejects the live sshd_config: $(cat "$tmpdir/sshd.log")"
+    for unit in 'passwordauthentication no' 'kbdinteractiveauthentication no' \
+        'permitemptypasswords no' 'pubkeyauthentication yes'; do
+        grep -qix "$unit" <<<"$got" || fail "sshd does not report: $unit"
+    done
+    grep -Eqix 'permitrootlogin (prohibit|without)-password' <<<"$got" || fail "sshd lets root use a password"
+    printf 'pass: sshd settings\n'
+}
+
 check_firewall
+check_logins
 printf 'ok\n'

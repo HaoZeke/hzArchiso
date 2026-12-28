@@ -10,15 +10,10 @@ exact disk confirmation, then hands the generated configuration to
 ~archinstall~. The shell backend ~hz-install~ remains available as a scriptable
 fallback.
 
-#+BEGIN_QUOTE
-hzlinarch=hzlinarch
-
-^-- USERNAME=PASSWORD
-#+END_QUOTE
-
-The live greeter is ~greetd~ with ~tuigreet~. If the greeter is unavailable on
-specific hardware, switch to another TTY with ~CTRL-ALT-F3~, log in with the
-credentials above, and run ~sway~.
+The live session logs in by itself and has no password, see [[*Live session access][Live session access]].
+~greetd~ starts Sway as ~hzlinarch~. If Sway does not start on specific
+hardware, switch to another TTY with ~CTRL-ALT-F3~, where ~hzlinarch~ is
+logged in too.
 
 Target profiles are selected with ~--profile~:
 
@@ -198,6 +193,34 @@ runs on the booted system, after the age identity is in place:
 chezmoi init --apply HaoZeke --branch chezmoi
 #+end_src
 
+* Live session access
+The ISO is public, so no account in it has a password. ~root~ and ~hzlinarch~
+are locked, and whoever sits at the machine is logged in:
+
+| Where | Session |
+| Graphical boot, tty1 | Sway as ~hzlinarch~, once per boot |
+| tty2 to tty6 | shell as ~hzlinarch~ |
+| ~systemd.unit=multi-user.target~, tty1 | shell as ~root~ |
+| Serial console (~console=ttyS0,115200~) | shell as ~root~ |
+| Emergency and rescue mode | shell as ~root~ |
+
+- ~hzlinarch~ uses ~sudo~ and polkit without a password.
+- After Sway ends, tty1 shows the greeter, which accepts no login while the
+  account is locked. Use tty2 and run ~sway~.
+- A screen locker cannot unlock a locked account. For the locker or the
+  greeter, set a password for this session first: ~sudo passwd hzlinarch~.
+- ~offlineInst.sh~ removes these logins from the copied system and asks for
+  the passwords of ~root~ and ~hzlinarch~.
+
+~sshd~ runs, takes keys only, and is reachable through Tailscale and the local
+bridges. To log in from the local network, add a key and open the port:
+
+#+begin_src bash
+mkdir -p -m 700 ~/.ssh
+curl -fsS https://github.com/USER.keys >> ~/.ssh/authorized_keys
+sudo nft add rule inet filter input tcp dport 22 accept
+#+end_src
+
 * Live firewall
 ~nftables.service~ loads ~/etc/nftables.conf~ before the network starts. It
 includes the ruleset that ~hz-install~ gives the installed ~rgx1gen11~
@@ -296,8 +319,8 @@ The TPM2 releases the key only while these PCRs keep their values:
 - ~--tpm2-pcrs 7~ survives a new ISO. It also releases the key to any other
   system that boots on this machine with the same Secure Boot state.
 - Without a PIN, whoever has this machine, the stick and the volume gets a
-  running session. The live login is public, so use ~--tpm2-with-pin~ when all
-  three travel together.
+  running session. The live session logs in by itself, so use
+  ~--tpm2-with-pin~ when all three travel together.
 - BIOS boot does not measure the kernel or the initramfs. Use a PIN there.
 - The PIN prompt uses the US keymap, like the passphrase prompt.
 - Wrong PINs count toward the TPM2's own lockout. While the TPM2 is locked out,
@@ -542,7 +565,7 @@ Target for the 16GB stick is a finished ISO under ~14GB. Historical size notes:
 Roughly ~903MB~.
 ** Features
 - LightDM + Aether Theme
-- Default user (hzlinarch:hzlinarh)
+- Default user (hzlinarch)
 - AUR helper (yay)
 - Sway (master, wlroots)
 - Caja
