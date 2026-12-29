@@ -169,10 +169,12 @@ write_profile_env() {
 package_has_kernel_profile() {
     local pkg="$1" want="$2" listed line
     local needle="usr/share/linux-rg/profiles/${want}.config"
+    # 0 = profile present, 1 = readable package without that profile,
+    # 2 = the archive cannot be listed. Callers must not treat 2 as a miss.
     if command -v bsdtar >/dev/null 2>&1; then
-        listed=$(bsdtar -tf "$pkg") || return 1
+        listed=$(bsdtar -tf "$pkg") || return 2
     elif command -v tar >/dev/null 2>&1; then
-        listed=$(tar -tf "$pkg") || return 1
+        listed=$(tar -tf "$pkg") || return 2
     else
         die "missing required command: tar"
     fi
@@ -192,10 +194,11 @@ package_has_kernel_profile() {
 # profile config (surf is usr/share/linux-rg/profiles/rgSURFLat.config).
 # Other packages in the same directory are left alone, so one directory
 # can hold a package per machine. No directory, or no matching kernel
-# package, keeps linux and linux-lts. A matching kernel without the
-# headers package of the same version stops the install.
+# package, keeps linux and linux-lts. A kernel package that cannot be
+# listed stops the install, as does a matching kernel without the
+# headers package of the same version.
 select_linux_rg_packages() {
-    local pkg base suffix headers
+    local pkg base suffix headers profile_status
     local -a kernel_pkgs=() matches=()
     use_linux_rg=0
     linux_rg_kernel_pkg=""
@@ -215,9 +218,13 @@ select_linux_rg_packages() {
         case "$base" in
             linux-rg-headers-[0-9]*) continue ;;
         esac
-        if package_has_kernel_profile "$pkg" "$kernel_profile"; then
-            matches+=("$pkg")
-        fi
+        profile_status=0
+        package_has_kernel_profile "$pkg" "$kernel_profile" || profile_status=$?
+        case "$profile_status" in
+            0) matches+=("$pkg") ;;
+            1) ;;
+            *) die "cannot read linux-rg package: ${base}" ;;
+        esac
     done
     if [ "${#matches[@]}" -eq 0 ]; then
         return 0
@@ -240,12 +247,19 @@ select_linux_rg_packages() {
 # from a local repository on the live system only, so the installed
 # pacman.conf never points at a path that disappears after reboot.
 install_linux_rg_repo() {
-    local local_repo
+    local local_repo kernel_base headers_base
     [ "$use_linux_rg" -eq 1 ] || return 0
     local_repo="$output_dir/linux-rg-repo"
+    # A retry reuses this directory. Drop the previous database and any
+    # package the selector did not choose before publishing this pair.
+    rm -rf "$local_repo"
     install -d -m 0755 "$local_repo"
     cp -f "$linux_rg_kernel_pkg" "$linux_rg_headers_pkg" "$local_repo"/
-    repo-add -q "$local_repo/hzlinuxrg.db.tar.gz" "$local_repo"/linux-rg-*.pkg.tar.* >/dev/null
+    kernel_base=${linux_rg_kernel_pkg##*/}
+    headers_base=${linux_rg_headers_pkg##*/}
+    repo-add -q "$local_repo/hzlinuxrg.db.tar.gz" \
+        "$local_repo/$kernel_base" \
+        "$local_repo/$headers_base" >/dev/null
     if ! grep -q '^\[hzlinuxrg\]' /etc/pacman.conf; then
         printf '\n[hzlinuxrg]\nSigLevel = Optional TrustAll\nServer = file://%s\n' "$local_repo" >>/etc/pacman.conf
     fi

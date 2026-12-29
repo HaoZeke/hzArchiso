@@ -368,6 +368,28 @@ fi
 grep -F -q 'linux-rg-headers package missing' "$tmpdir/missing-headers.err" \
     || fail "missing headers error should name linux-rg-headers"
 
+unreadable="$tmpdir/unreadable"
+mkdir -p "$unreadable"
+printf 'not a package\n' >"$unreadable/linux-rg-9.0-1-x86_64.pkg.tar.gz"
+if "$installer" --dry-run --profile surf --dmi-dir "$empty" --linux-rg-dir "$unreadable" \
+    --target-disk /dev/testdisk --output-dir "$tmpdir/unreadable-out" >/dev/null 2>"$tmpdir/unreadable.err"; then
+    fail "an unreadable linux-rg package should stop the install"
+fi
+grep -F -q 'cannot read linux-rg package: linux-rg-9.0-1-x86_64.pkg.tar.gz' "$tmpdir/unreadable.err" \
+    || fail "unreadable package error should name the archive"
+
+unreadable_mixed="$tmpdir/unreadable-mixed"
+mkdir -p "$unreadable_mixed"
+printf 'not a package\n' >"$unreadable_mixed/linux-rg-9.0-1-x86_64.pkg.tar.gz"
+make_kernel_pkg "$unreadable_mixed/linux-rg-7.4-16-x86_64.pkg.tar.gz" rgSURFLat
+printf 'headers\n' >"$unreadable_mixed/linux-rg-headers-7.4-16-x86_64.pkg.tar.gz"
+if "$installer" --dry-run --profile surf --dmi-dir "$empty" --linux-rg-dir "$unreadable_mixed" \
+    --target-disk /dev/testdisk --output-dir "$tmpdir/unreadable-mixed-out" >/dev/null 2>"$tmpdir/unreadable-mixed.err"; then
+    fail "an unreadable package beside a match should stop the install"
+fi
+grep -F -q 'cannot read linux-rg package: linux-rg-9.0-1-x86_64.pkg.tar.gz' "$tmpdir/unreadable-mixed.err" \
+    || fail "mixed unreadable package error should name the archive"
+
 ambiguous="$tmpdir/ambiguous"
 mkdir -p "$ambiguous"
 make_kernel_pkg "$ambiguous/linux-rg-7.4-1-x86_64.pkg.tar.gz" rgam5terra
