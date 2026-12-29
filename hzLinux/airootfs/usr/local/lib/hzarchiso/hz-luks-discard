@@ -1,0 +1,159 @@
+#!/usr/bin/env bash
+# Turn on LUKS discard for the encrypted root archinstall 4.3 actually boots,
+# and keep fstrim.timer off beside btrfs discard=async.
+#
+# A passphrase root uses the encrypt hook and
+# cryptdevice=PARTUUID=...:name. The third field is what that hook passes to
+# cryptsetup, so allow-discards has to be there. An HSM root uses sd-encrypt
+# and rd.luks.options. A crypttab line is how systemd opens any later mapping,
+# and archinstall writes "luks" in that field. This script patches whichever
+# of those the install wrote. It does not invent a crypttab entry: a second
+# unlock of the root mapper would ask for the passphrase again.
+#
+# Usage: hz-luks-discard [ROOT]
+# ROOT defaults to /. arch-chroot runs this with no argument.
+set -euo pipefail
+
+root=${1:-/}
+
+patch_cmdline_line() {
+    local line=$1 word rest first remain name opts out=""
+    local seen_luks_name=0 seen_luks_opts=0
+    local -a words=()
+
+    case "$line" in
+        *cryptdevice=* | *rd.luks.name=* | *rd.luks.options=*) ;;
+        *)
+            printf '%s\n' "$line"
+            return 0
+            ;;
+    esac
+
+    read -r -a words <<< "$line"
+    for word in "${words[@]}"; do
+        case "$word" in
+            cryptdevice=*)
+                rest=${word#cryptdevice=}
+                if [[ $rest == *:* ]]; then
+                    first=${rest%%:*}
+                    remain=${rest#*:}
+                    name=${remain%%:*}
+                    if [[ $remain == *:* ]]; then
+                        opts=${remain#*:}
+                        case ",${opts}," in
+                            *,allow-discards,*) ;;
+                            *) opts="${opts:+${opts},}allow-discards" ;;
+                        esac
+                        word="cryptdevice=${first}:${name}:${opts}"
+                    else
+                        word="cryptdevice=${first}:${name}:allow-discards"
+                    fi
+                fi
+                ;;
+            rd.luks.name=*)
+                seen_luks_name=1
+                ;;
+            rd.luks.options=*)
+                seen_luks_opts=1
+                opts=${word#rd.luks.options=}
+                case ",${opts}," in
+                    *,discard,*) ;;
+                    *) word="rd.luks.options=${opts:+${opts},}discard" ;;
+                esac
+                ;;
+        esac
+        out+="${word} "
+    done
+    if [ "$seen_luks_name" -eq 1 ] && [ "$seen_luks_opts" -eq 0 ]; then
+        out+="rd.luks.options=discard "
+    fi
+    printf '%s\n' "${out%" "}"
+}
+
+patch_text_file() {
+    local file=$1 tmp line new changed=0
+    [ -f "$file" ] || return 0
+    tmp=$(mktemp)
+    while IFS= read -r line || [ -n "$line" ]; do
+        new=$(patch_cmdline_line "$line")
+        if [ "$new" != "$line" ]; then
+            changed=1
+        fi
+        printf '%s\n' "$new"
+    done <"$file" >"$tmp"
+    if [ "$changed" -eq 1 ]; then
+        cat "$tmp" >"$file"
+    fi
+    rm -f "$tmp"
+}
+
+patch_crypttab_line() {
+    local line=$1 opts
+    local -a fields=()
+
+    case "$line" in
+        '' | \#*)
+            printf '%s\n' "$line"
+            return 0
+            ;;
+    esac
+    read -r -a fields <<< "$line"
+    if [ "${#fields[@]}" -ne 4 ]; then
+        printf '%s\n' "$line"
+        return 0
+    fi
+    opts=${fields[3]}
+    case ",${opts}," in
+        *,luks,*) ;;
+        *)
+            printf '%s\n' "$line"
+            return 0
+            ;;
+    esac
+    case ",${opts}," in
+        *,discard,* | *,allow-discards,*)
+            printf '%s\n' "$line"
+            return 0
+            ;;
+    esac
+    printf '%s %s %s %s\n' "${fields[0]}" "${fields[1]}" "${fields[2]}" "${opts},discard"
+}
+
+patch_crypttab() {
+    local file=$1 tmp line new changed=0
+    [ -f "$file" ] || return 0
+    tmp=$(mktemp)
+    while IFS= read -r line || [ -n "$line" ]; do
+        new=$(patch_crypttab_line "$line")
+        if [ "$new" != "$line" ]; then
+            changed=1
+        fi
+        printf '%s\n' "$new"
+    done <"$file" >"$tmp"
+    if [ "$changed" -eq 1 ]; then
+        cat "$tmp" >"$file"
+    fi
+    rm -f "$tmp"
+}
+
+disable_fstrim() {
+    local wants="$root/etc/systemd/system/timers.target.wants/fstrim.timer"
+    if [ -e "$wants" ] || [ -L "$wants" ]; then
+        rm -f "$wants"
+    fi
+    install -d "$root/etc/systemd/system"
+    ln -sfn /dev/null "$root/etc/systemd/system/fstrim.timer"
+}
+
+shopt -s nullglob
+entries=(
+    "$root"/boot/loader/entries/*.conf
+    "$root"/efi/loader/entries/*.conf
+    "$root"/boot/efi/loader/entries/*.conf
+)
+shopt -u nullglob
+for entry in "${entries[@]}"; do
+    patch_text_file "$entry"
+done
+patch_crypttab "$root/etc/crypttab"
+disable_fstrim

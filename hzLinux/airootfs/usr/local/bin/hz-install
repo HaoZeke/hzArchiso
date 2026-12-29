@@ -395,10 +395,19 @@ config_path="$output_dir/user_configuration.json"
 creds_path="$output_dir/user_credentials.json"
 
 render_config() {
-    local script_dir ruleset nft_enable
+    local script_dir ruleset nft_enable luks_script luks_discard
     script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
     ruleset="${script_dir}/../share/hzarchiso/nftables.conf"
     [ -f "$ruleset" ] || die "missing host firewall ruleset: $ruleset"
+    # btrfs discard=async is a mount option, so genfstab records it.
+    # LUKS discard is not a DiskEncryption field. archinstall 4.3 boots a
+    # passphrase root with cryptdevice=PARTUUID=...:name and no root crypttab
+    # entry, and it writes that cmdline before custom commands. The helper
+    # patches the entry (and any crypttab luks line) and masks fstrim.timer.
+    # It is last so nothing after it enables the timer.
+    luks_script="${script_dir}/../lib/hzarchiso/hz-luks-discard"
+    [ -f "$luks_script" ] || die "missing LUKS discard helper: $luks_script"
+    luks_discard=$(<"$luks_script")
     nft_enable="tmp=\$(mktemp) && cat >\"\$tmp\" <<'END_RULESET'
 $(cat "$ruleset")
 END_RULESET
@@ -406,6 +415,7 @@ nft --check --file \"\$tmp\" && install -m 0644 \"\$tmp\" /etc/nftables.conf && 
     jq -n \
         --arg disk "$target_disk" \
         --arg nft_enable "$nft_enable" \
+        --arg luks_discard "$luks_discard" \
         --arg hostname "$hostname" \
         --arg username "$username" \
         --arg timezone "$timezone" \
@@ -471,7 +481,7 @@ nft --check --file \"\$tmp\" && install -m 0644 \"\$tmp\" /etc/nftables.conf && 
                       "unit": "MiB",
                       "value": $root_size_mib
                     },
-                    "mount_options": ["compress=zstd", "noatime"],
+                    "mount_options": ["compress=zstd", "noatime", "discard=async"],
                     "mountpoint": null,
                     "obj_id": "hz-root",
                     "start": {
@@ -700,6 +710,7 @@ nft --check --file \"\$tmp\" && install -m 0644 \"\$tmp\" /etc/nftables.conf && 
           else
             .
           end
+        | .custom_commands += [$luks_discard]
         '
 }
 

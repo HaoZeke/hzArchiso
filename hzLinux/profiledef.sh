@@ -24,6 +24,7 @@ file_permissions=(
   ["/usr/local/bin/hz-install"]="0:0:755"
   ["/usr/local/bin/hz-install-tui"]="0:0:755"
   ["/usr/local/lib/hzarchiso/linux-rg-archiso-profile"]="0:0:755"
+  ["/usr/local/lib/hzarchiso/hz-luks-discard"]="0:0:755"
   ["/usr/local/bin/hz-private-bootstrap"]="0:0:755"
   ["/usr/local/bin/hz-persist-ctl"]="0:0:755"
   ["/etc/systemd/system-generators/hz-persist-generator"]="0:0:755"

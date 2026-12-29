@@ -159,6 +159,14 @@ stops the install. On a real install, hz-install builds a local repository from
 the selected pair and adds it to the live ~/etc/pacman.conf~ only, so the
 installed system never points at a path that is gone after reboot.
 
+The root filesystem is encrypted Btrfs. Subvolume mounts use ~compress=zstd~,
+~noatime~, and ~discard=async~. A passphrase root boots through the encrypt
+hook as ~cryptdevice=PARTUUID=...:root~, so the install adds ~allow-discards~
+on that option. An existing crypttab ~luks~ line gains ~discard~, and an HSM
+root that already uses ~rd.luks.name~ gains ~rd.luks.options=discard~. The
+install does not add a root crypttab entry. ~fstrim.timer~ is masked, so
+periodic trim is not enabled beside ~discard=async~.
+
 Render the Latitude 5340 profile:
 
 #+begin_src bash
