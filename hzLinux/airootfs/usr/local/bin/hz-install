@@ -399,6 +399,11 @@ render_config() {
     script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
     ruleset="${script_dir}/../share/hzarchiso/nftables.conf"
     [ -f "$ruleset" ] || die "missing host firewall ruleset: $ruleset"
+    # Terra installs tuned and does not enable it. tuned-ppd is left out:
+    # it implements the power-profiles API and overwrites the amd-pstate EPP
+    # values rg-terra-power-apply writes. Dotfiles sets
+    # DISABLE_POWER_PROFILES_DAEMON=1 and only disables
+    # power-profiles-daemon.service.
     # btrfs discard=async is a mount option, so genfstab records it.
     # LUKS discard is not a DiskEncryption field. archinstall 4.3 boots a
     # passphrase root with cryptdevice=PARTUUID=...:name and no root crypttab
@@ -656,8 +661,7 @@ nft --check --file \"\$tmp\" && install -m 0644 \"\$tmp\" /etc/nftables.conf && 
               "nvidia-utils",
               "nvidia-settings",
               "opencl-nvidia",
-              "tuned",
-              "tuned-ppd"
+              "tuned"
             ])
           elif $profile == "rglat5340" then
             .packages += [

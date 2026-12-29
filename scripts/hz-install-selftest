@@ -192,7 +192,7 @@ jq empty "$terra_config" >/dev/null || fail "rgam5terra config is not valid JSON
 jq empty "$terra_creds" >/dev/null || fail "rgam5terra credentials are not valid JSON"
 
 assert_jq "$terra_config" '.hostname == "rgam5terra"' "rgam5terra hostname was not rendered"
-for pkg in amd-ucode nvidia-open-dkms nvidia-utils nvidia-settings opencl-nvidia tuned tuned-ppd; do
+for pkg in amd-ucode nvidia-open-dkms nvidia-utils nvidia-settings opencl-nvidia tuned; do
     # shellcheck disable=SC2016
     assert_jq "$terra_config" '.packages | index($pkg)' "rgam5terra package missing: $pkg" --arg pkg "$pkg"
 done
@@ -201,6 +201,12 @@ for pkg in linux-rg linux-rg-headers; do
         fail "rgam5terra without a matching package should keep stock kernels, found $pkg"
     fi
 done
+if jq -e '.packages | index("tuned-ppd")' "$terra_config" >/dev/null; then
+    fail "rgam5terra must not install tuned-ppd"
+fi
+if jq -e 'any(.custom_commands[]; test("systemctl enable.*tuned"))' "$terra_config" >/dev/null; then
+    fail "rgam5terra must not enable tuned"
+fi
 for pkg in tlp tlp-rdw thermald; do
     if jq -e --arg pkg "$pkg" '.packages | index($pkg)' "$terra_config" >/dev/null; then
         fail "rgam5terra should not install laptop-only package: $pkg"

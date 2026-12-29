@@ -119,10 +119,10 @@ render "$terra" \
     --dmi-dir "$empty" \
     --username rgoswami \
     --timezone America/Chicago
-[ "$(digest "$terra/user_configuration.json")" = "a0eaebfdac4a2ca4d63cd18ad2aff905d59989896690ca458f382f7878cd7044" ] \
+[ "$(digest "$terra/user_configuration.json")" = "7270095d2f7c9ecfcbcbcd7bcb4c42da469f6ae4f639fadee5d0d0c2e2ea228b" ] \
     || fail "rgam5terra JSON changed"
 expect_env "$terra" rgam5terra rgam5terra argument generic
-for pkg in amd-ucode nvidia-open-dkms nvidia-utils nvidia-settings opencl-nvidia tuned tuned-ppd; do
+for pkg in amd-ucode nvidia-open-dkms nvidia-utils nvidia-settings opencl-nvidia tuned; do
     # shellcheck disable=SC2016
     assert_jq "$terra/user_configuration.json" '.packages | index($pkg)' "rgam5terra package missing: $pkg" --arg pkg "$pkg"
 done
@@ -131,6 +131,12 @@ for pkg in linux-rg linux-rg-headers; do
         fail "rgam5terra without a matching package should keep stock kernels, found $pkg"
     fi
 done
+if jq -e '.packages | index("tuned-ppd")' "$terra/user_configuration.json" >/dev/null; then
+    fail "rgam5terra must not install tuned-ppd"
+fi
+if jq -e 'any(.custom_commands[]; test("systemctl enable.*tuned"))' "$terra/user_configuration.json" >/dev/null; then
+    fail "rgam5terra must not enable tuned"
+fi
 assert_jq "$terra/user_configuration.json" '.kernels == ["linux", "linux-lts"]' "rgam5terra kernels changed"
 
 # A Terra hostname does not select the Terra package set.

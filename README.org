@@ -63,7 +63,7 @@ are insufficient; the container *is* the Arch-capable builder.
 | Live ISO architecture | ~x86_64~ only (no aarch64/ARM ISO) |
 | Dual-vendor hardware | Ship both ~intel-ucode~ and ~amd-ucode~; EFI/syslinux/GRUB early-load *both* microcode images before the stock live ~initramfs-linux.img~ |
 | Live boot kernel | Stock Arch ~linux~ (~vmlinuz-linux~ / ~initramfs-linux.img~) is always the default entry. Not an AMD-only / znver5-only sole live kernel. A build with ~linux-rg~ packages adds a second, optional entry, see [[*Optional linux-rg live kernel][Optional linux-rg live kernel]] |
-| Terra install kernels | ~linux~ and ~linux-lts~, plus ~linux-rg~ when ~--linux-rg-dir~ holds a package that contains ~usr/share/linux-rg/profiles/rgam5terra.config~ and the matching headers package. ~hz-install --profile rgam5terra~ also adds ~amd-ucode~, the NVIDIA open DKMS stack, and ~tuned~ / ~tuned-ppd~ |
+| Terra install kernels | ~linux~ and ~linux-lts~, plus ~linux-rg~ when ~--linux-rg-dir~ holds a package that contains ~usr/share/linux-rg/profiles/rgam5terra.config~ and the matching headers package. ~hz-install --profile rgam5terra~ also adds ~amd-ucode~, the NVIDIA open DKMS stack, and ~tuned~. ~tuned-ppd~ is omitted so it does not overwrite amd-pstate EPP |
 | How ~linux-rg~ is produced | In an Arch container: ~LINUX_RG_PROFILE=rgam5terra makepkg~ from the ~linux-rg~ tree (not on AUR). Copy the packages to ~--linux-rg-dir~ (default ~/opt/hzarchiso/linux-rg~) for ~hz-install~, or to ~HZARCHISO_LINUX_RG_DIR~ / ~HZARCHISO_PREBUILT_DIR~ for the optional live kernel |
 | How packages enter hzArchiso | ~aurpkgs.txt~ is the AUR package list for the live image. It does not list ~linux-rg~, ~linux-rg-headers~, ~linux-nitrous~, or ~linux-nitrous-headers~. ~make aur-repo~ builds that list into ~file:///repo/hzarchiso~ and copies a prebuilt only for a name on the list that is not on the AUR. The optional live ~linux-rg~ kernel is ~HZARCHISO_LINUX_RG_DIR~, or ~HZARCHISO_PREBUILT_DIR~ when that variable is unset and the directory holds a ~linux-rg~ package. The installed system takes ~linux-rg~ from ~--linux-rg-dir~, not from ~aurpkgs.txt~ |
 | Primary builder | Elja: ~tmux~ → ~srun --pty~ → ~podman run … archlinux:base-devel~ (kernel makepkg, then ~make aur-repo~ / ~make build~). Any native Arch host works the same without the container |
@@ -101,8 +101,10 @@ The current profile emphasizes:
 - surf target tooling: the same Intel audio and media packages, with kernel
   profile rgSURFLat
 - rgam5terra target tooling: amd-ucode, nvidia-open-dkms, nvidia-utils,
-  nvidia-settings, opencl-nvidia, tuned, tuned-ppd, and ~linux-rg~ /
-  ~linux-rg-headers~ when ~--linux-rg-dir~ has the Terra profile package
+  nvidia-settings, opencl-nvidia, tuned (installed, not enabled), and
+  ~linux-rg~ / ~linux-rg-headers~ when ~--linux-rg-dir~ has the Terra
+  profile package. ~tuned-ppd~ is not installed: Terra sets amd-pstate EPP
+  directly and ~DISABLE_POWER_PROFILES_DAEMON=1~
 - bootstrap and development tooling: chezmoi, age, pass, git, openssh, gh,
   glab, podman, build/debug tools
 - AUR payload from ~aurpkgs.txt~: Enpass, pCloud, Cryptomator,
