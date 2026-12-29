@@ -30,7 +30,7 @@ Target profiles are selected with ~--profile~:
   The hardware packages match the other Latitude. When no hostname is given,
   the installed name is ~rgSURFLat~.
 - ~rgam5terra~ selects the Terra AM5 desktop target with AMD microcode,
-  ~linux-rg~ / ~linux-rg-headers~ (prebuilt into the ~hzarchiso~ custom repo),
+  ~linux-rg~ / ~linux-rg-headers~ (from ~--linux-rg-dir~, not the ~hzarchiso~ repo),
   NVIDIA open DKMS drivers, NVIDIA userspace/OpenCL tooling, and tuned. It
   omits laptop-only target packages such as ~tlp~, ~tlp-rdw~, and ~thermald~.
   Install kernels are stock ~linux~, ~linux-lts~, and ~linux-rg~ (additive;
@@ -60,8 +60,8 @@ are insufficient; the container *is* the Arch-capable builder.
 | Dual-vendor hardware | Ship both ~intel-ucode~ and ~amd-ucode~; EFI/syslinux/GRUB early-load *both* microcode images before the stock live ~initramfs-linux.img~ |
 | Live boot kernel | Stock Arch ~linux~ (~vmlinuz-linux~ / ~initramfs-linux.img~) is always the default entry. Not an AMD-only / znver5-only sole live kernel. A build with ~linux-rg~ packages adds a second, optional entry, see [[*Optional linux-rg live kernel][Optional linux-rg live kernel]] |
 | Terra install kernels | ~linux~, ~linux-lts~, and ~linux-rg~ (additive). ~hz-install --profile rgam5terra~ also adds ~linux-rg-headers~, ~amd-ucode~, NVIDIA open DKMS stack, and ~tuned~ / ~tuned-ppd~ |
-| How ~linux-rg~ is produced | In Arch container: ~LINUX_RG_PROFILE=rgam5terra makepkg~ from the ~linux-rg~ tree (not on AUR). Packages land in ~HZARCHISO_PREBUILT_DIR~ |
-| How packages enter hzArchiso | ~aurpkgs.txt~ lists ~linux-rg~ and ~linux-rg-headers~; ~make aur-repo~ injects matching ~${pkg}-[0-9]*.pkg.tar*~ from ~HZARCHISO_PREBUILT_DIR~ into ~file:///repo/hzarchiso~. Missing prebuilts fail closed: ~missing prebuilt package for non-AUR package: linux-rg~ |
+| How ~linux-rg~ is produced | In an Arch container: ~LINUX_RG_PROFILE=rgam5terra makepkg~ from the ~linux-rg~ tree (not on AUR). Copy the packages to ~--linux-rg-dir~ (default ~/opt/hzarchiso/linux-rg~) for ~hz-install~, or to ~HZARCHISO_LINUX_RG_DIR~ / ~HZARCHISO_PREBUILT_DIR~ for the optional live kernel |
+| How packages enter hzArchiso | ~aurpkgs.txt~ is the AUR package list for the live image. It does not list ~linux-rg~, ~linux-rg-headers~, ~linux-nitrous~, or ~linux-nitrous-headers~. ~make aur-repo~ builds that list into ~file:///repo/hzarchiso~ and copies a prebuilt only for a name on the list that is not on the AUR. The optional live ~linux-rg~ kernel is ~HZARCHISO_LINUX_RG_DIR~, or ~HZARCHISO_PREBUILT_DIR~ when that variable is unset and the directory holds a ~linux-rg~ package. The installed system takes ~linux-rg~ from ~--linux-rg-dir~, not from ~aurpkgs.txt~ |
 | Primary builder | Elja: ~tmux~ → ~srun --pty~ → ~podman run … archlinux:base-devel~ (kernel makepkg, then ~make aur-repo~ / ~make build~). Any native Arch host works the same without the container |
 | USB target | Aim ISO under ~14GB~ for a 16GB stick; artifacts under ~out/~ (or documented elja work path) |
 
@@ -101,10 +101,10 @@ The current profile emphasizes:
   tuned-ppd
 - bootstrap and development tooling: chezmoi, age, pass, git, openssh, gh,
   glab, podman, build/debug tools
-- AUR/local payload: linux-nitrous, linux-nitrous-headers, linux-rg,
-  linux-rg-headers (prebuilt via ~HZARCHISO_PREBUILT_DIR~), Enpass, pCloud,
-  Windscribe, Cryptomator, gnome-encfs-manager, yay, rtl88xxau DKMS, and the
-  existing git variants for Sway/Wayland helper tools
+- AUR payload from ~aurpkgs.txt~: Enpass, pCloud, Cryptomator,
+  gnome-encfs-manager, yay, rtl88xxau DKMS, and the git variants for the
+  Sway/Wayland helper tools. ~linux-rg~ and ~linux-nitrous~ are not on that
+  list
 
 * Installer
 Run the TUI from the live environment:
@@ -396,13 +396,11 @@ syslinux menus were rendered; the GRUB menu was only syntax-checked.
 
 * Build Steps
 Build and validation should run on an Arch builder or in an Arch container.
-~linux-rg~ / ~linux-rg-headers~ are listed in ~aurpkgs.txt~ and are *not* on
-AUR: place finished packages in ~HZARCHISO_PREBUILT_DIR~ first.
+~aurpkgs.txt~ does not list ~linux-rg~ or ~linux-nitrous~. A prebuilt directory
+is only required when that file names a package that is not on the AUR.
 
 #+begin_src bash
 sudo install -d -o "$(id -u)" -g "$(id -g)" /repo/hzarchiso
-export HZARCHISO_PREBUILT_DIR=/path/to/prebuilt
-# must contain linux-rg-[0-9]*.pkg.tar* and linux-rg-headers-[0-9]*.pkg.tar*
 HZARCHISO_INSTALL_BUILT=1 make aur-repo
 make tui-check
 make check
@@ -411,15 +409,16 @@ make build
 #+end_src
 
 The ~aur-repo~ target builds package bases from AUR metadata, adds direct-clone
-legacy AUR bases when the RPC result is unavailable, copies packages supplied by
-~HZARCHISO_PREBUILT_DIR~ (required for ~linux-rg~ / ~linux-rg-headers~ and any
-binary-only entries), and writes a pacman repository named ~hzarchiso~. The
-~build~ target verifies that this repository contains every package in
-~aurpkgs.txt~ before running ~mkarchiso~. Missing non-AUR prebuilts fail closed
-with ~missing prebuilt package for non-AUR package: …~.
+legacy AUR bases when the RPC result is unavailable, copies a prebuilt from
+~HZARCHISO_PREBUILT_DIR~ when a name in ~aurpkgs.txt~ is not on the AUR, and
+writes a pacman repository named ~hzarchiso~. The ~build~ target verifies that
+this repository contains every package in ~aurpkgs.txt~ before running
+~mkarchiso~. A missing non-AUR prebuilt fails closed with
+~missing prebuilt package for non-AUR package: …~. ~make aur-repo~ does not
+inject ~linux-rg~.
 
-The AUR build tree defaults to ~/repo/hzarchiso/build~ so large packages such as
-~linux-nitrous~ use the same mounted filesystem as the local package repository.
+The AUR build tree defaults to ~/repo/hzarchiso/build~ so a large package uses
+the same mounted filesystem as the local package repository.
 Set ~HZARCHISO_BUILD_DIR~ when the repository path is not on a roomy filesystem.
 
 Containerized builds need a writable ~/repo/hzarchiso~, prebuilt dir, and a
@@ -492,8 +491,11 @@ Slurm allocation and an Arch container (~podman~ is available). Control the long
 session from ~tmux~ so disconnects do not kill ~srun~. Order of operations:
 
 1. ~LINUX_RG_PROFILE=rgam5terra makepkg~ in Arch container → ~PREBUILT/~
-2. ~HZARCHISO_PREBUILT_DIR=$PREBUILT make aur-repo~ (injects ~linux-rg~)
-3. ~make build~ (~mkarchiso~) → ~out/*.iso~ sized for a 16GB stick (~&lt;14GB~)
+2. ~make aur-repo~ builds ~aurpkgs.txt~. It does not inject ~linux-rg~.
+3. ~HZARCHISO_PREBUILT_DIR=$PREBUILT make build~ (~mkarchiso~) → ~out/*.iso~
+   sized for a 16GB stick (~&lt;14GB~). When ~HZARCHISO_LINUX_RG_DIR~ is unset
+   and ~$PREBUILT~ holds a ~linux-rg~ package, that package is the optional
+   live kernel.
 
 Artifact layout:
 
