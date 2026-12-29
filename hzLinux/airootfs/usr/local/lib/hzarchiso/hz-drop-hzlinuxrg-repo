@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+# Remove the live-only [hzlinuxrg] repository from a pacman.conf.
+#
+# hz-install writes exactly these three lines:
+#   [hzlinuxrg]
+#   SigLevel = Optional TrustAll
+#   Server = file://...
+# archinstall copies the live pacman.conf into the installed system. The
+# Server path is on the live USB, so the target must not keep the stanza.
+#
+# Usage: hz-drop-hzlinuxrg-repo [PACMAN_CONF]
+# PACMAN_CONF defaults to /etc/pacman.conf. A missing file or a file
+# without the stanza is left unchanged.
+set -euo pipefail
+
+conf=${1:-/etc/pacman.conf}
+[ -f "$conf" ] || exit 0
+grep -q '^\[hzlinuxrg\]$' "$conf" || exit 0
+sed -i '/^\[hzlinuxrg\]$/,+2d' "$conf"

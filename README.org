@@ -47,7 +47,9 @@ used only when it contains
 ~rgSURFLat.config~ (~surf~). With no directory, or no package for this
 machine, the install keeps ~linux~ and ~linux-lts~. A kernel package that
 cannot be listed stops the install, as does a matching kernel without the
-headers package of the same version.
+headers package of the same version. Two profiles built at the same version
+have the same package filename, so each machine needs its own
+~--linux-rg-dir~ when those packages would otherwise overwrite each other.
 
 ** Best path (dual Intel+AMD live media + linux-rg + 16GB USB + elja)
 
@@ -155,14 +157,19 @@ packages in ~/opt/hzarchiso/linux-rg~ on the live system, or pass
 ~--linux-rg-dir DIR~. hz-install installs a pair only when the kernel package
 contains ~usr/share/linux-rg/profiles/<kernel profile>.config~ for the selected
 machine (~rgSURFLat.config~ for ~surf~) and ~linux-rg-headers~ has the same
-version suffix. Other packages in that directory are ignored, so one directory
-can hold a package per machine. With no matching kernel package the install
-keeps ~linux~ and ~linux-lts~. A kernel package that cannot be listed stops
-the install, as does a matching kernel without its headers package. On a real
-install, hz-install replaces its local repository with the selected pair and
-adds that repository to the live ~/etc/pacman.conf~ only, so a retry cannot
-publish an older package and the installed system never points at a path that
-is gone after reboot.
+version suffix. Other packages in that directory are ignored. Two profiles
+built at the same version share one filename, because the profile is not part
+of the package version, so give each machine its own ~--linux-rg-dir~ in that
+case. With no matching kernel package the install keeps ~linux~ and
+~linux-lts~. A kernel package that cannot be listed stops the install, as does
+a matching kernel without its headers package. On a real install, hz-install
+builds the local repository beside any previous one and swaps it in only after
+~repo-add~ succeeds. It rewrites the live ~[hzlinuxrg]~ stanza so ~Server~
+names this output directory. archinstall copies that ~/etc/pacman.conf~ into
+the target, and a custom command then removes the stanza, so the installed
+system does not sync a path that is gone after reboot. A later install that
+keeps the stock kernels removes the stanza from the live ~/etc/pacman.conf~
+as well.
 
 The root filesystem is encrypted Btrfs. Subvolume mounts use ~compress=zstd~,
 ~noatime~, and ~discard=async~. A passphrase root boots through the encrypt
