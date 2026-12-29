@@ -19,6 +19,18 @@ assert_jq() {
     jq -e "$@" "$filter" "$file" >/dev/null || fail "$message"
 }
 
+assert_trim() {
+    local file=$1
+    local luks_script="${repo_root}/hzLinux/airootfs/usr/local/lib/hzarchiso/hz-luks-discard"
+    assert_jq "$file" '.disk_config.device_modifications[0].partitions[1].fs_type == "btrfs"' "root filesystem must stay btrfs"
+    assert_jq "$file" '.disk_config.device_modifications[0].partitions[1].mount_options == ["compress=zstd", "noatime", "discard=async"]' "btrfs mounts must use discard=async"
+    jq -r '.custom_commands[-1]' "$file" >"$tmpdir/luks-cmd"
+    cmp -s "$luks_script" "$tmpdir/luks-cmd" || fail "last custom command must be the LUKS discard helper"
+    if jq -e 'any(.custom_commands[]; test("systemctl enable( --now)? fstrim"))' "$file" >/dev/null; then
+        fail "fstrim.timer must not be enabled"
+    fi
+}
+
 command -v jq >/dev/null 2>&1 || fail "jq is required for this selftest"
 
 tmpdir=$(mktemp -d)
@@ -47,6 +59,7 @@ assert_jq "$config" '.timezone == "America/Chicago"' "timezone was not rendered"
 assert_jq "$config" '.bootloader_config.bootloader == "Systemd-boot"' "bootloader was not rendered"
 assert_jq "$config" '.disk_config.device_modifications[0].device == "/dev/testdisk"' "target disk was not rendered"
 assert_jq "$config" '.disk_encryption.encryption_type == "luks"' "LUKS encryption was not rendered"
+assert_trim "$config"
 assert_jq "$config" '.disk_encryption.partitions[0] == "hz-root"' "root encryption target was not rendered"
 assert_jq "$config" '.kernels | index("linux")' "linux kernel missing"
 assert_jq "$config" '.kernels | index("linux-lts")' "linux-lts kernel missing"
@@ -150,6 +163,7 @@ for pkg in amd-ucode nvidia-open-dkms tuned; do
     fi
 done
 assert_jq "$lat_config" 'any(.["custom_commands"][]; contains("machine_name = \"rglat5340\""))' "rglat5340 machine name missing"
+assert_trim "$lat_config"
 for pkg in nftables geoclue firejail bpf unbound; do
     if jq -e --arg pkg "$pkg" '.packages | index($pkg)' "$lat_config" >/dev/null; then
         fail "rglat5340 should keep its current package list, found $pkg"
@@ -199,6 +213,7 @@ if jq -e '.kernels | index("linux-rg")' "$terra_config" >/dev/null; then
 fi
 assert_jq "$terra_config" 'any(.["custom_commands"][]; contains("machine_name = \"rgam5terra\""))' "rgam5terra machine name missing"
 assert_jq "$terra_config" 'any(.["custom_commands"][]; contains("have_cuda = \"yes\""))' "rgam5terra CUDA flag missing"
+assert_trim "$terra_config"
 for pkg in nftables geoclue firejail bpf unbound wireguard-tools; do
     if jq -e --arg pkg "$pkg" '.packages | index($pkg)' "$terra_config" >/dev/null; then
         fail "rgam5terra should keep its current package list, found $pkg"

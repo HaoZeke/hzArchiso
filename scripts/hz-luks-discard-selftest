@@ -1,0 +1,81 @@
+#!/usr/bin/env bash
+# Exercises hz-luks-discard against a fake installed root.
+set -euo pipefail
+
+repo_root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+helper="${repo_root}/hzLinux/airootfs/usr/local/lib/hzarchiso/hz-luks-discard"
+
+fail() {
+    printf 'FAIL: %s\n' "$*" >&2
+    exit 1
+}
+
+[ -f "$helper" ] || fail "missing helper: $helper"
+[ -x "$helper" ] || fail "helper is not executable: $helper"
+
+tmpdir=$(mktemp -d)
+trap 'rm -rf "$tmpdir"' EXIT
+
+write_root() {
+    local root=$1
+    install -d "$root/boot/loader/entries" "$root/efi/loader/entries" \
+        "$root/boot/efi/loader/entries" "$root/etc" \
+        "$root/etc/systemd/system/timers.target.wants"
+    printf '%s\n' 'options cryptdevice=PARTUUID=abc:root root=/dev/mapper/root rw' \
+        >"$root/boot/loader/entries/arch.conf"
+    printf '%s\n' 'options cryptdevice=UUID=xyz:crypt:timeout=10 root=/dev/mapper/crypt rw' \
+        >"$root/efi/loader/entries/keep.conf"
+    printf '%s\n' 'options rd.luks.name=UUID=hsm=root root=/dev/mapper/root rw' \
+        >"$root/boot/efi/loader/entries/hsm.conf"
+    printf '%s\n' 'title  Arch Linux' >"$root/boot/loader/entries/plain.conf"
+    printf '%s\n' \
+        'root PARTUUID=abc none luks' \
+        '# comment stays' \
+        'swap PARTUUID=swap none swap' \
+        >"$root/etc/crypttab"
+    ln -s /usr/lib/systemd/system/fstrim.timer \
+        "$root/etc/systemd/system/timers.target.wants/fstrim.timer"
+}
+
+root="$tmpdir/root"
+write_root "$root"
+"$helper" "$root"
+
+grep -F -q -x 'options cryptdevice=PARTUUID=abc:root:allow-discards root=/dev/mapper/root rw' \
+    "$root/boot/loader/entries/arch.conf" \
+    || fail "cryptdevice did not gain allow-discards"
+grep -F -q -x 'options cryptdevice=UUID=xyz:crypt:timeout=10,allow-discards root=/dev/mapper/crypt rw' \
+    "$root/efi/loader/entries/keep.conf" \
+    || fail "existing cryptdevice options did not gain allow-discards"
+grep -F -q -x 'options rd.luks.name=UUID=hsm=root root=/dev/mapper/root rw rd.luks.options=discard' \
+    "$root/boot/efi/loader/entries/hsm.conf" \
+    || fail "rd.luks.name did not gain rd.luks.options=discard"
+grep -F -q -x 'title  Arch Linux' "$root/boot/loader/entries/plain.conf" \
+    || fail "a line without LUKS tokens changed"
+grep -F -q -x 'root PARTUUID=abc none luks,discard' "$root/etc/crypttab" \
+    || fail "crypttab luks line did not gain discard"
+grep -F -q -x '# comment stays' "$root/etc/crypttab" \
+    || fail "crypttab comment changed"
+grep -F -q -x 'swap PARTUUID=swap none swap' "$root/etc/crypttab" \
+    || fail "non-luks crypttab line changed"
+if [ -e "$root/etc/systemd/system/timers.target.wants/fstrim.timer" ]; then
+    fail "fstrim.timer wants symlink was kept"
+fi
+[ -L "$root/etc/systemd/system/fstrim.timer" ] || fail "fstrim.timer was not masked"
+[ "$(readlink "$root/etc/systemd/system/fstrim.timer")" = "/dev/null" ] \
+    || fail "fstrim.timer mask does not point at /dev/null"
+
+# Idempotent, including an options line that already carries discard.
+printf '%s\n' 'options rd.luks.options=fido2-device=auto,discard root=/dev/mapper/root' \
+    >"$root/boot/loader/entries/arch.conf"
+printf '%s\n' 'root PARTUUID=abc none luks,discard' >"$root/etc/crypttab"
+cp -a "$root/boot/loader/entries/arch.conf" "$tmpdir/arch.before"
+cp -a "$root/etc/crypttab" "$tmpdir/crypttab.before"
+"$helper" "$root"
+cmp -s "$tmpdir/arch.before" "$root/boot/loader/entries/arch.conf" \
+    || fail "a second run changed an entry that already discards"
+cmp -s "$tmpdir/crypttab.before" "$root/etc/crypttab" \
+    || fail "a second run changed a crypttab line that already discards"
+[ -L "$root/etc/systemd/system/fstrim.timer" ] || fail "a second run removed the fstrim mask"
+
+printf 'ok\n'

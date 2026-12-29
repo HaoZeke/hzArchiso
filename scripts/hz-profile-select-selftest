@@ -93,7 +93,7 @@ render "$x1" \
     --hostname rgx1gen11 \
     --username rgoswami \
     --timezone America/Chicago
-[ "$(digest "$x1/user_configuration.json")" = "2b03ac66bc3687fb490dfcb8172d6a55159b32c07fb88a8bb5eb026579e9f687" ] \
+[ "$(digest "$x1/user_configuration.json")" = "02ef9a0d706d0e76b6e9ba1de0dd70f2989fe642da6875c3e28cc651d81531ca" ] \
     || fail "default profile JSON changed"
 expect_env "$x1" rgx1gen11 rgx1gen11 argument generic
 
@@ -109,7 +109,7 @@ cmp -s "$x1/user_configuration.json" "$x1_explicit/user_configuration.json" \
 
 lat_out="$tmpdir/lat"
 render "$lat_out" --profile rglat5340 --dmi-dir "$empty"
-[ "$(digest "$lat_out/user_configuration.json")" = "efba83e25eb2e9f21fc1e868bff61535857e6ef02cfc8ddb764f76d877d10548" ] \
+[ "$(digest "$lat_out/user_configuration.json")" = "414a6daa06b0242ec8399d8ccc2997914f76c97a9a804cd71bf551c2d3065bec" ] \
     || fail "rglat5340 JSON changed"
 expect_env "$lat_out" rglat5340 rglat5340 argument generic
 
@@ -119,7 +119,7 @@ render "$terra" \
     --dmi-dir "$empty" \
     --username rgoswami \
     --timezone America/Chicago
-[ "$(digest "$terra/user_configuration.json")" = "1903bdf9953eae15d709477580d6bbb38f2cb1fdbb394fb7246534f41ed66192" ] \
+[ "$(digest "$terra/user_configuration.json")" = "a0eaebfdac4a2ca4d63cd18ad2aff905d59989896690ca458f382f7878cd7044" ] \
     || fail "rgam5terra JSON changed"
 expect_env "$terra" rgam5terra rgam5terra argument generic
 for pkg in amd-ucode nvidia-open-dkms nvidia-utils nvidia-settings opencl-nvidia tuned tuned-ppd; do
