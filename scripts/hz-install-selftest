@@ -60,6 +60,9 @@ assert_jq "$config" '.bootloader_config.bootloader == "Systemd-boot"' "bootloade
 assert_jq "$config" '.disk_config.device_modifications[0].device == "/dev/testdisk"' "target disk was not rendered"
 assert_jq "$config" '.disk_encryption.encryption_type == "luks"' "LUKS encryption was not rendered"
 assert_trim "$config"
+if jq -e 'any(.custom_commands[]; contains("hzlinuxrg"))' "$config" >/dev/null; then
+    fail "stock kernels must not remove an hzlinuxrg repository"
+fi
 assert_jq "$config" '.disk_encryption.partitions[0] == "hz-root"' "root encryption target was not rendered"
 assert_jq "$config" '.kernels | index("linux")' "linux kernel missing"
 assert_jq "$config" '.kernels | index("linux-lts")' "linux-lts kernel missing"

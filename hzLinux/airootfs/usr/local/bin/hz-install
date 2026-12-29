@@ -243,26 +243,55 @@ select_linux_rg_packages() {
     use_linux_rg=1
 }
 
-# linux-rg is not in the Arch repositories. Serve the selected packages
-# from a local repository on the live system only, so the installed
-# pacman.conf never points at a path that disappears after reboot.
+# linux-rg is not in the Arch repositories. The live pacman.conf gets a
+# file:// repository so the install can fetch the selected pair. archinstall
+# copies that file into the target, and the path is gone after reboot, so
+# the rendered custom command removes the [hzlinuxrg] stanza there.
+# The database is built beside any previous repository and swapped in only
+# after repo-add succeeds. A retry rewrites Server to the current directory.
+# An install that keeps the stock kernels removes the live stanza, so a
+# failed rebuild cannot leave pacman syncing a repository with no database.
+hzlinuxrg_drop_helper() {
+    local script_dir
+    script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+    printf '%s\n' "${script_dir}/../lib/hzarchiso/hz-drop-hzlinuxrg-repo"
+}
+
 install_linux_rg_repo() {
-    local local_repo kernel_base headers_base
-    [ "$use_linux_rg" -eq 1 ] || return 0
+    local local_repo stage kernel_base headers_base helper backup
+    helper=$(hzlinuxrg_drop_helper)
+    [ -x "$helper" ] || die "missing hzlinuxrg helper: $helper"
+    if [ "$use_linux_rg" -ne 1 ]; then
+        "$helper" /etc/pacman.conf
+        return 0
+    fi
     local_repo="$output_dir/linux-rg-repo"
-    # A retry reuses this directory. Drop the previous database and any
-    # package the selector did not choose before publishing this pair.
-    rm -rf "$local_repo"
-    install -d -m 0755 "$local_repo"
-    cp -f "$linux_rg_kernel_pkg" "$linux_rg_headers_pkg" "$local_repo"/
+    stage=$(mktemp -d "${output_dir}/linux-rg-stage.XXXXXX")
     kernel_base=${linux_rg_kernel_pkg##*/}
     headers_base=${linux_rg_headers_pkg##*/}
-    repo-add -q "$local_repo/hzlinuxrg.db.tar.gz" \
-        "$local_repo/$kernel_base" \
-        "$local_repo/$headers_base" >/dev/null
-    if ! grep -q '^\[hzlinuxrg\]' /etc/pacman.conf; then
-        printf '\n[hzlinuxrg]\nSigLevel = Optional TrustAll\nServer = file://%s\n' "$local_repo" >>/etc/pacman.conf
+    if ! cp -f "$linux_rg_kernel_pkg" "$linux_rg_headers_pkg" "$stage"/ \
+        || ! repo-add -q "$stage/hzlinuxrg.db.tar.gz" \
+            "$stage/$kernel_base" \
+            "$stage/$headers_base" >/dev/null; then
+        rm -rf "$stage"
+        die "could not build the linux-rg repository"
     fi
+    backup="${local_repo}.old"
+    rm -rf "$backup"
+    if [ -d "$local_repo" ]; then
+        mv "$local_repo" "$backup"
+    fi
+    if ! mv "$stage" "$local_repo"; then
+        if [ -d "$backup" ]; then
+            mv "$backup" "$local_repo"
+        fi
+        rm -rf "$stage"
+        die "could not publish the linux-rg repository"
+    fi
+    rm -rf "$backup"
+    # Replace any previous stanza so Server names this output directory.
+    "$helper" /etc/pacman.conf
+    printf '\n[hzlinuxrg]\nSigLevel = Optional TrustAll\nServer = file://%s\n' "$local_repo" >>/etc/pacman.conf
     pacman -Sy >/dev/null
 }
 
@@ -409,7 +438,7 @@ config_path="$output_dir/user_configuration.json"
 creds_path="$output_dir/user_credentials.json"
 
 render_config() {
-    local script_dir ruleset nft_enable luks_script luks_discard
+    local script_dir ruleset nft_enable luks_script luks_discard drop_script drop_hzlinuxrg
     script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
     ruleset="${script_dir}/../share/hzarchiso/nftables.conf"
     [ -f "$ruleset" ] || die "missing host firewall ruleset: $ruleset"
@@ -427,6 +456,9 @@ render_config() {
     luks_script="${script_dir}/../lib/hzarchiso/hz-luks-discard"
     [ -f "$luks_script" ] || die "missing LUKS discard helper: $luks_script"
     luks_discard=$(<"$luks_script")
+    drop_script=$(hzlinuxrg_drop_helper)
+    [ -f "$drop_script" ] || die "missing hzlinuxrg helper: $drop_script"
+    drop_hzlinuxrg=$(<"$drop_script")
     nft_enable="tmp=\$(mktemp) && cat >\"\$tmp\" <<'END_RULESET'
 $(cat "$ruleset")
 END_RULESET
@@ -435,6 +467,7 @@ nft --check --file \"\$tmp\" && install -m 0644 \"\$tmp\" /etc/nftables.conf && 
         --arg disk "$target_disk" \
         --arg nft_enable "$nft_enable" \
         --arg luks_discard "$luks_discard" \
+        --arg drop_hzlinuxrg "$drop_hzlinuxrg" \
         --arg hostname "$hostname" \
         --arg username "$username" \
         --arg timezone "$timezone" \
@@ -725,6 +758,7 @@ nft --check --file \"\$tmp\" && install -m 0644 \"\$tmp\" /etc/nftables.conf && 
         | if $use_linux_rg then
             .kernels += ["linux-rg"]
             | .packages += ["linux-rg", "linux-rg-headers"]
+            | .custom_commands += [$drop_hzlinuxrg]
           else
             .
           end

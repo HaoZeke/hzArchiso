@@ -324,6 +324,51 @@ assert_linux_rg() {
     assert_jq "$config" '.packages | index("linux-rg-headers")' "linux-rg-headers package missing"
 }
 
+assert_hzlinuxrg_drop() {
+    local config=$1 conf=$tmpdir/pacman.conf drop=$tmpdir/drop-hzlinuxrg.sh
+    local again=$tmpdir/pacman-again.conf
+    jq -r '.custom_commands[] | select(contains("hzlinuxrg"))' "$config" >"$drop"
+    [ -s "$drop" ] || fail "linux-rg install did not render the hzlinuxrg removal"
+    cat >"$conf" <<'EOF'
+# comment stays
+[options]
+Architecture = auto
+
+[core]
+Include = /etc/pacman.d/mirrorlist
+
+[hzlinuxrg]
+SigLevel = Optional TrustAll
+Server = file:///run/hz-install/linux-rg-repo
+
+[extra]
+Include = /etc/pacman.d/mirrorlist
+
+[custom]
+Server = file:///somewhere/else
+EOF
+    bash "$drop" "$conf"
+    if grep -q 'hzlinuxrg' "$conf"; then
+        fail "hzlinuxrg stanza was not removed from pacman.conf"
+    fi
+    if grep -q 'Optional TrustAll' "$conf"; then
+        fail "hzlinuxrg SigLevel line was left in pacman.conf"
+    fi
+    if grep -q 'file:///run/hz-install/linux-rg-repo' "$conf"; then
+        fail "hzlinuxrg Server line was left in pacman.conf"
+    fi
+    grep -q '^# comment stays$' "$conf" || fail "pacman.conf comment was removed"
+    grep -q '^\[options\]$' "$conf" || fail "pacman.conf options section was removed"
+    grep -q '^Architecture = auto$' "$conf" || fail "pacman.conf Architecture line was removed"
+    grep -q '^\[core\]$' "$conf" || fail "pacman.conf core section was removed"
+    grep -q '^\[extra\]$' "$conf" || fail "pacman.conf extra section was removed"
+    grep -q '^\[custom\]$' "$conf" || fail "pacman.conf custom section was removed"
+    grep -q '^Server = file:///somewhere/else$' "$conf" || fail "another Server line was removed"
+    cp -a "$conf" "$again"
+    bash "$drop" "$conf"
+    cmp -s "$again" "$conf" || fail "a second hzlinuxrg removal changed pacman.conf"
+}
+
 wrong_dir="$tmpdir/wrong-pkgs"
 mkdir -p "$wrong_dir"
 make_kernel_pkg "$wrong_dir/linux-rg-7.4-1-x86_64.pkg.tar.gz" rgx1gen11
@@ -344,6 +389,10 @@ render "$right_out" --profile rgam5terra --dmi-dir "$empty" --linux-rg-dir "$rig
 assert_linux_rg "$right_out/user_configuration.json"
 if cmp -s "$terra/user_configuration.json" "$right_out/user_configuration.json"; then
     fail "a matching linux-rg package should change the Terra JSON"
+fi
+assert_hzlinuxrg_drop "$right_out/user_configuration.json"
+if jq -e 'any(.custom_commands[]; contains("hzlinuxrg"))' "$terra/user_configuration.json" >/dev/null; then
+    fail "stock Terra kernels must not remove an hzlinuxrg repository"
 fi
 
 mixed_dir="$tmpdir/mixed-pkgs"
