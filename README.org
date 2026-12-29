@@ -30,19 +30,23 @@ Target profiles are selected with ~--profile~:
   The hardware packages match the other Latitude. When no hostname is given,
   the installed name is ~rgSURFLat~.
 - ~rgam5terra~ selects the Terra AM5 desktop target with AMD microcode,
-  ~linux-rg~ / ~linux-rg-headers~ (from ~--linux-rg-dir~, not the ~hzarchiso~ repo),
   NVIDIA open DKMS drivers, NVIDIA userspace/OpenCL tooling, and tuned. It
   omits laptop-only target packages such as ~tlp~, ~tlp-rdw~, and ~thermald~.
-  Install kernels are stock ~linux~, ~linux-lts~, and ~linux-rg~ (additive;
-  stock kernels remain for rollback and dual-vendor safety).
+  Stock ~linux~ and ~linux-lts~ stay installed for rollback.
 
 ~linux-rg-archiso-profile~ resolves the profile. ~--profile~ passes a name
 through it, including the ~rgSURFLat~ alias. ~--select~ reads DMI, or asks
 on a terminal. The hostname is only the installed name. It does not choose
 hardware packages. A dry-run also writes ~linux-rg-profile.env~ beside the
-JSON, with ~profile~, ~kernel_profile~, ~source~, and ~detected~. For
-~rgam5terra~, a ~linux-rg~ package in ~--linux-rg-dir~ is used only when
-that package contains ~usr/share/linux-rg/profiles/rgam5terra.config~.
+JSON, with ~profile~, ~kernel_profile~, ~source~, and ~detected~. Every
+machine profile can add ~linux-rg~ and ~linux-rg-headers~ from
+~--linux-rg-dir~ (default ~/opt/hzarchiso/linux-rg~). The kernel package is
+used only when it contains
+~usr/share/linux-rg/profiles/<kernel profile>.config~. That file is
+~rgam5terra.config~, ~rgx1gen11.config~, ~rglat5340.config~, or
+~rgSURFLat.config~ (~surf~). With no directory, or no package for this
+machine, the install keeps ~linux~ and ~linux-lts~. A matching kernel
+without the headers package of the same version stops the install.
 
 ** Best path (dual Intel+AMD live media + linux-rg + 16GB USB + elja)
 
@@ -59,7 +63,7 @@ are insufficient; the container *is* the Arch-capable builder.
 | Live ISO architecture | ~x86_64~ only (no aarch64/ARM ISO) |
 | Dual-vendor hardware | Ship both ~intel-ucode~ and ~amd-ucode~; EFI/syslinux/GRUB early-load *both* microcode images before the stock live ~initramfs-linux.img~ |
 | Live boot kernel | Stock Arch ~linux~ (~vmlinuz-linux~ / ~initramfs-linux.img~) is always the default entry. Not an AMD-only / znver5-only sole live kernel. A build with ~linux-rg~ packages adds a second, optional entry, see [[*Optional linux-rg live kernel][Optional linux-rg live kernel]] |
-| Terra install kernels | ~linux~, ~linux-lts~, and ~linux-rg~ (additive). ~hz-install --profile rgam5terra~ also adds ~linux-rg-headers~, ~amd-ucode~, NVIDIA open DKMS stack, and ~tuned~ / ~tuned-ppd~ |
+| Terra install kernels | ~linux~ and ~linux-lts~, plus ~linux-rg~ when ~--linux-rg-dir~ holds a package that contains ~usr/share/linux-rg/profiles/rgam5terra.config~ and the matching headers package. ~hz-install --profile rgam5terra~ also adds ~amd-ucode~, the NVIDIA open DKMS stack, and ~tuned~ / ~tuned-ppd~ |
 | How ~linux-rg~ is produced | In an Arch container: ~LINUX_RG_PROFILE=rgam5terra makepkg~ from the ~linux-rg~ tree (not on AUR). Copy the packages to ~--linux-rg-dir~ (default ~/opt/hzarchiso/linux-rg~) for ~hz-install~, or to ~HZARCHISO_LINUX_RG_DIR~ / ~HZARCHISO_PREBUILT_DIR~ for the optional live kernel |
 | How packages enter hzArchiso | ~aurpkgs.txt~ is the AUR package list for the live image. It does not list ~linux-rg~, ~linux-rg-headers~, ~linux-nitrous~, or ~linux-nitrous-headers~. ~make aur-repo~ builds that list into ~file:///repo/hzarchiso~ and copies a prebuilt only for a name on the list that is not on the AUR. The optional live ~linux-rg~ kernel is ~HZARCHISO_LINUX_RG_DIR~, or ~HZARCHISO_PREBUILT_DIR~ when that variable is unset and the directory holds a ~linux-rg~ package. The installed system takes ~linux-rg~ from ~--linux-rg-dir~, not from ~aurpkgs.txt~ |
 | Primary builder | Elja: ~tmux~ → ~srun --pty~ → ~podman run … archlinux:base-devel~ (kernel makepkg, then ~make aur-repo~ / ~make build~). Any native Arch host works the same without the container |
@@ -79,7 +83,7 @@ into the ~archinstall~ JSON files.
 The current profile emphasizes:
 
 - encrypted Btrfs install flow with ~linux~ and ~linux-lts~ (plus ~linux-rg~
-  for ~rgam5terra~)
+  when ~--linux-rg-dir~ holds a package for the selected kernel profile)
 - Sway, Waybar, foot, fuzzel, greetd, and tuigreet
 - PipeWire, WirePlumber, ~xdg-desktop-portal~, and
   ~xdg-desktop-portal-wlr~
@@ -96,9 +100,9 @@ The current profile emphasizes:
   intel-media-driver, vulkan-intel, intel-gpu-tools
 - surf target tooling: the same Intel audio and media packages, with kernel
   profile rgSURFLat
-- rgam5terra target tooling: amd-ucode, linux-rg, linux-rg-headers,
-  nvidia-open-dkms, nvidia-utils, nvidia-settings, opencl-nvidia, tuned,
-  tuned-ppd
+- rgam5terra target tooling: amd-ucode, nvidia-open-dkms, nvidia-utils,
+  nvidia-settings, opencl-nvidia, tuned, tuned-ppd, and ~linux-rg~ /
+  ~linux-rg-headers~ when ~--linux-rg-dir~ has the Terra profile package
 - bootstrap and development tooling: chezmoi, age, pass, git, openssh, gh,
   glab, podman, build/debug tools
 - AUR payload from ~aurpkgs.txt~: Enpass, pCloud, Cryptomator,
@@ -143,12 +147,17 @@ hz-install --dry-run \
   --output-dir /tmp/hz-install-rgam5terra
 #+end_src
 
-~rgam5terra~ installs ~linux-rg~ and ~linux-rg-headers~, which are not in the
-Arch repositories. Put both packages in ~/opt/hzarchiso/linux-rg~ on the live
-system, or pass ~--linux-rg-dir DIR~. hz-install builds a local repository from
-them and adds it to the live ~/etc/pacman.conf~ only, so the installed system
-never points at a path that is gone after reboot. The install stops before
-touching the disk if either package is missing.
+~linux-rg~ and ~linux-rg-headers~ are not in the Arch repositories. Put the
+packages in ~/opt/hzarchiso/linux-rg~ on the live system, or pass
+~--linux-rg-dir DIR~. hz-install installs a pair only when the kernel package
+contains ~usr/share/linux-rg/profiles/<kernel profile>.config~ for the selected
+machine (~rgSURFLat.config~ for ~surf~) and ~linux-rg-headers~ has the same
+version suffix. Other packages in that directory are ignored, so one directory
+can hold a package per machine. With no matching kernel package the install
+keeps ~linux~ and ~linux-lts~. A matching kernel without its headers package
+stops the install. On a real install, hz-install builds a local repository from
+the selected pair and adds it to the live ~/etc/pacman.conf~ only, so the
+installed system never points at a path that is gone after reboot.
 
 Render the Latitude 5340 profile:
 
@@ -414,7 +423,7 @@ legacy AUR bases when the RPC result is unavailable, copies a prebuilt from
 writes a pacman repository named ~hzarchiso~. The ~build~ target verifies that
 this repository contains every package in ~aurpkgs.txt~ before running
 ~mkarchiso~. A missing non-AUR prebuilt fails closed with
-~missing prebuilt package for non-AUR package: …~. ~make aur-repo~ does not
+~missing prebuilt package for non-AUR package: ...~. ~make aur-repo~ does not
 inject ~linux-rg~.
 
 The AUR build tree defaults to ~/repo/hzarchiso/build~ so a large package uses
@@ -474,13 +483,15 @@ The ~build~ target compiles ~hz-install-tui~ into
 ~hzLinux/airootfs/usr/local/bin/hz-install-tui~, validates the profile, and runs
 ~mkarchiso~. ISO images land under ~out/~ (default ~outDir~ in the Makefile).
 
-On the live USB, install Terra (stock kernels *plus* ~linux-rg~):
+On the live USB, install Terra. Stock kernels stay. ~linux-rg~ is added when
+the package directory has the Terra profile:
 
 #+begin_src bash
 hz-install-tui --profile rgam5terra
-# or
-hz-install --profile rgam5terra --target-disk /dev/nvme0n1 …
-# kernels: linux, linux-lts, linux-rg
+# or, with a package that contains usr/share/linux-rg/profiles/rgam5terra.config
+hz-install --profile rgam5terra --linux-rg-dir /opt/hzarchiso/linux-rg \
+  --target-disk /dev/nvme0n1 ...
+# kernels: linux, linux-lts, and linux-rg when that package is present
 #+end_src
 
 ** Elja (~srun~ + ~tmux~) procedure — kernel makepkg → prebuilt → ISO
@@ -492,7 +503,7 @@ session from ~tmux~ so disconnects do not kill ~srun~. Order of operations:
 
 1. ~LINUX_RG_PROFILE=rgam5terra makepkg~ in Arch container → ~PREBUILT/~
 2. ~make aur-repo~ builds ~aurpkgs.txt~. It does not inject ~linux-rg~.
-3. ~HZARCHISO_PREBUILT_DIR=$PREBUILT make build~ (~mkarchiso~) → ~out/*.iso~
+3. ~HZARCHISO_PREBUILT_DIR=$PREBUILT make build~ (~mkarchiso~) -> ~out/*.iso~
    sized for a 16GB stick (~&lt;14GB~). When ~HZARCHISO_LINUX_RG_DIR~ is unset
    and ~$PREBUILT~ holds a ~linux-rg~ package, that package is the optional
    live kernel.
