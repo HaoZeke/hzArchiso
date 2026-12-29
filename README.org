@@ -45,8 +45,9 @@ used only when it contains
 ~usr/share/linux-rg/profiles/<kernel profile>.config~. That file is
 ~rgam5terra.config~, ~rgx1gen11.config~, ~rglat5340.config~, or
 ~rgSURFLat.config~ (~surf~). With no directory, or no package for this
-machine, the install keeps ~linux~ and ~linux-lts~. A matching kernel
-without the headers package of the same version stops the install.
+machine, the install keeps ~linux~ and ~linux-lts~. A kernel package that
+cannot be listed stops the install, as does a matching kernel without the
+headers package of the same version.
 
 ** Best path (dual Intel+AMD live media + linux-rg + 16GB USB + elja)
 
@@ -156,10 +157,12 @@ contains ~usr/share/linux-rg/profiles/<kernel profile>.config~ for the selected
 machine (~rgSURFLat.config~ for ~surf~) and ~linux-rg-headers~ has the same
 version suffix. Other packages in that directory are ignored, so one directory
 can hold a package per machine. With no matching kernel package the install
-keeps ~linux~ and ~linux-lts~. A matching kernel without its headers package
-stops the install. On a real install, hz-install builds a local repository from
-the selected pair and adds it to the live ~/etc/pacman.conf~ only, so the
-installed system never points at a path that is gone after reboot.
+keeps ~linux~ and ~linux-lts~. A kernel package that cannot be listed stops
+the install, as does a matching kernel without its headers package. On a real
+install, hz-install replaces its local repository with the selected pair and
+adds that repository to the live ~/etc/pacman.conf~ only, so a retry cannot
+publish an older package and the installed system never points at a path that
+is gone after reboot.
 
 The root filesystem is encrypted Btrfs. Subvolume mounts use ~compress=zstd~,
 ~noatime~, and ~discard=async~. A passphrase root boots through the encrypt
