@@ -15,6 +15,9 @@ output_dir="/run/hz-install"
 dry_run=0
 slow_network=0
 linux_rg_dir="/opt/hzarchiso/linux-rg"
+use_linux_rg=0
+linux_rg_kernel_pkg=""
+linux_rg_headers_pkg=""
 profile_set=0
 select_machine=0
 interactive=0
@@ -48,8 +51,13 @@ Options:
   --output-dir PATH         Directory for rendered JSON.
   --slow-network            Keep pacman downloading through stalls instead of
                             aborting the transaction (DisableDownloadTimeout).
-  --linux-rg-dir PATH       Directory holding linux-rg and linux-rg-headers
-                            packages for rgam5terra (default /opt/hzarchiso/linux-rg).
+  --linux-rg-dir PATH       Directory of linux-rg and linux-rg-headers packages
+                            (default /opt/hzarchiso/linux-rg). A package is
+                            installed only when it contains
+                            usr/share/linux-rg/profiles/<kernel profile>.config
+                            for the selected machine. surf uses rgSURFLat.config.
+                            With no matching pair the install keeps linux and
+                            linux-lts.
   -h, --help                Show this help.
 USAGE
 }
@@ -172,69 +180,71 @@ package_has_kernel_profile() {
     # under pipefail when the profile path is early in a long listing, so a
     # package that contains the profile would be rejected.
     while IFS= read -r line; do
-        if [ "$line" = "$needle" ]; then
+        if [ "$line" = "$needle" ] || [ "$line" = "./$needle" ]; then
             return 0
         fi
     done <<< "$listed"
     return 1
 }
 
-# rgam5terra installs linux-rg beside the stock kernels. The package is
-# accepted only when it was built for the selected kernel profile.
-# strict=1 is a real install and requires both packages. A dry-run with
-# an empty directory still renders. A directory that already holds a
-# package must hold the matching pair.
-prepare_linux_rg_repo() {
-    local strict="$1"
-    local pkg base local_repo
-    local -a rg_pkgs=()
-    local has_kernel=0
-    local has_headers=0
-    if [ "$profile" != "rgam5terra" ]; then
-        return 0
-    fi
+# Every machine profile can install linux-rg beside the stock kernels.
+# The kernel package is accepted only when it embeds this machine's
+# profile config (surf is usr/share/linux-rg/profiles/rgSURFLat.config).
+# Other packages in the same directory are left alone, so one directory
+# can hold a package per machine. No directory, or no matching kernel
+# package, keeps linux and linux-lts. A matching kernel without the
+# headers package of the same version stops the install.
+select_linux_rg_packages() {
+    local pkg base suffix headers
+    local -a kernel_pkgs=() matches=()
+    use_linux_rg=0
+    linux_rg_kernel_pkg=""
+    linux_rg_headers_pkg=""
     if [ ! -d "$linux_rg_dir" ]; then
-        if [ "$strict" -eq 1 ]; then
-            die "rgam5terra needs linux-rg and linux-rg-headers packages in $linux_rg_dir"
-        fi
         return 0
     fi
     shopt -s nullglob
-    rg_pkgs=("$linux_rg_dir"/linux-rg-[0-9]*.pkg.tar.* "$linux_rg_dir"/linux-rg-headers-[0-9]*.pkg.tar.*)
+    kernel_pkgs=("$linux_rg_dir"/linux-rg-[0-9]*.pkg.tar.*)
     shopt -u nullglob
-    if [ "${#rg_pkgs[@]}" -gt 0 ]; then
-        rg_pkgs=("${rg_pkgs[@]/%.sig/}")
-    fi
-    for pkg in "${rg_pkgs[@]}"; do
+    for pkg in "${kernel_pkgs[@]}"; do
         [ -f "$pkg" ] || continue
+        case "$pkg" in
+            *.sig) continue ;;
+        esac
         base=${pkg##*/}
         case "$base" in
-            linux-rg-headers-[0-9]*)
-                has_headers=1
-                ;;
-            linux-rg-[0-9]*)
-                has_kernel=1
-                if ! package_has_kernel_profile "$pkg" "$kernel_profile"; then
-                    die "linux-rg package does not contain the ${kernel_profile} profile: ${base}"
-                fi
-                ;;
+            linux-rg-headers-[0-9]*) continue ;;
         esac
-    done
-    if [ "$has_kernel" -eq 0 ] && [ "$has_headers" -eq 0 ]; then
-        if [ "$strict" -eq 1 ]; then
-            die "rgam5terra needs linux-rg and linux-rg-headers packages in $linux_rg_dir"
+        if package_has_kernel_profile "$pkg" "$kernel_profile"; then
+            matches+=("$pkg")
         fi
+    done
+    if [ "${#matches[@]}" -eq 0 ]; then
         return 0
     fi
-    if [ "$has_kernel" -ne 1 ] || [ "$has_headers" -ne 1 ]; then
-        die "rgam5terra needs linux-rg and linux-rg-headers packages in $linux_rg_dir"
+    if [ "${#matches[@]}" -gt 1 ]; then
+        die "multiple linux-rg packages contain the ${kernel_profile} profile in $linux_rg_dir"
     fi
-    if [ "$strict" -eq 0 ]; then
-        return 0
+    linux_rg_kernel_pkg=${matches[0]}
+    base=${linux_rg_kernel_pkg##*/}
+    suffix=${base#linux-rg-}
+    headers="${linux_rg_dir}/linux-rg-headers-${suffix}"
+    if [ ! -f "$headers" ]; then
+        die "linux-rg-headers package missing for ${base} in $linux_rg_dir"
     fi
+    linux_rg_headers_pkg=$headers
+    use_linux_rg=1
+}
+
+# linux-rg is not in the Arch repositories. Serve the selected packages
+# from a local repository on the live system only, so the installed
+# pacman.conf never points at a path that disappears after reboot.
+install_linux_rg_repo() {
+    local local_repo
+    [ "$use_linux_rg" -eq 1 ] || return 0
     local_repo="$output_dir/linux-rg-repo"
     install -d -m 0755 "$local_repo"
-    cp -f "${rg_pkgs[@]}" "$local_repo"/
+    cp -f "$linux_rg_kernel_pkg" "$linux_rg_headers_pkg" "$local_repo"/
     repo-add -q "$local_repo/hzlinuxrg.db.tar.gz" "$local_repo"/linux-rg-*.pkg.tar.* >/dev/null
     if ! grep -q '^\[hzlinuxrg\]' /etc/pacman.conf; then
         printf '\n[hzlinuxrg]\nSigLevel = Optional TrustAll\nServer = file://%s\n' "$local_repo" >>/etc/pacman.conf
@@ -403,6 +413,7 @@ nft --check --file \"\$tmp\" && install -m 0644 \"\$tmp\" /etc/nftables.conf && 
         --arg chezmoi_key_layout "$chezmoi_key_layout" \
         --arg machine_name "$machine_name" \
         --arg profile "$profile" \
+        --argjson use_linux_rg "$( [ "$use_linux_rg" -eq 1 ] && printf true || printf false )" \
         --argjson root_size_mib "$root_size_mib" \
         '
         {
@@ -629,11 +640,8 @@ nft --check --file \"\$tmp\" && install -m 0644 \"\$tmp\" /etc/nftables.conf && 
           ]
         }
         | if $profile == "rgam5terra" then
-            .kernels += ["linux-rg"]
-            | .packages = ((.packages - ["tlp", "tlp-rdw", "thermald"]) + [
+            .packages = ((.packages - ["tlp", "tlp-rdw", "thermald"]) + [
               "amd-ucode",
-              "linux-rg",
-              "linux-rg-headers",
               "nvidia-open-dkms",
               "nvidia-utils",
               "nvidia-settings",
@@ -686,6 +694,12 @@ nft --check --file \"\$tmp\" && install -m 0644 \"\$tmp\" /etc/nftables.conf && 
           else
             .
           end
+        | if $use_linux_rg then
+            .kernels += ["linux-rg"]
+            | .packages += ["linux-rg", "linux-rg-headers"]
+          else
+            .
+          end
         '
 }
 
@@ -711,8 +725,13 @@ render_creds() {
         }'
 }
 
+# v4l2loopback-dkms stays on the package list. linux-rg v7.4-16 builds
+# that module for every profile that includes generic.config and installs
+# /etc/dkms/v4l2loopback.conf so DKMS skips *-rg. Stock linux and linux-lts
+# still need the DKMS package. ddcci is not installed from here.
+select_linux_rg_packages
+
 if [ "$dry_run" -eq 1 ]; then
-    prepare_linux_rg_repo 0
     render_config >"$config_path"
     render_creds "CHANGEME" "CHANGEME" "CHANGEME" >"$creds_path"
     write_profile_env
@@ -760,10 +779,7 @@ if [ "$slow_network" -eq 1 ] && ! grep -q '^DisableDownloadTimeout' /etc/pacman.
     printf 'hz-install: disabling the pacman download timeout for a slow network\n' >&2
     sed -i '/^\[options\]/a DisableDownloadTimeout' /etc/pacman.conf
 fi
-# linux-rg is not in the Arch repositories. Serve the packages from a local
-# repository on the live system only, so the installed pacman.conf never
-# points at a path that disappears after reboot. Missing packages fail closed.
-prepare_linux_rg_repo 1
+install_linux_rg_repo
 if ! pacman-key --list-keys >/dev/null 2>&1; then
     printf 'hz-install: pacman keyring is not initialized; initializing\n' >&2
     systemctl stop pacman-init.service 2>/dev/null || true
