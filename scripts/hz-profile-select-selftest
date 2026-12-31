@@ -121,6 +121,9 @@ render "$terra" \
     --timezone America/Chicago
 [ "$(digest "$terra/user_configuration.json")" = "7270095d2f7c9ecfcbcbcd7bcb4c42da469f6ae4f639fadee5d0d0c2e2ea228b" ] \
     || fail "rgam5terra JSON changed"
+if jq -e 'any(.custom_commands[]; contains("80-linux-rg.preset"))' "$terra/user_configuration.json" >/dev/null; then
+    fail "rgam5terra without linux-rg must not install the seat preset"
+fi
 expect_env "$terra" rgam5terra rgam5terra argument generic
 for pkg in amd-ucode nvidia-open-dkms nvidia-utils nvidia-settings opencl-nvidia tuned; do
     # shellcheck disable=SC2016
@@ -391,6 +394,10 @@ if cmp -s "$terra/user_configuration.json" "$right_out/user_configuration.json";
     fail "a matching linux-rg package should change the Terra JSON"
 fi
 assert_hzlinuxrg_drop "$right_out/user_configuration.json"
+assert_jq "$right_out/user_configuration.json" 'any(.custom_commands[]; contains("80-linux-rg.preset"))' "rgam5terra with linux-rg must install the seat preset"
+assert_jq "$right_out/user_configuration.json" 'any(.custom_commands[]; contains("disable asa-router.service"))' "rgam5terra preset must disable the ASA router"
+assert_jq "$right_out/user_configuration.json" 'any(.custom_commands[]; contains("disable asa-router-sleep.service"))' "rgam5terra preset must disable the ASA sleep unit"
+assert_jq "$right_out/user_configuration.json" 'any(.custom_commands[]; contains("80-linux-rg.preset") and contains("{ systemctl disable asa-router.service asa-router-sleep.service || true; }"))' "rgam5terra preset must disable the ASA units only after the preset is written"
 if jq -e 'any(.custom_commands[]; contains("hzlinuxrg"))' "$terra/user_configuration.json" >/dev/null; then
     fail "stock Terra kernels must not remove an hzlinuxrg repository"
 fi
@@ -468,6 +475,11 @@ select_profile_pkg rglat5340 rglat5340
 select_profile_pkg surf rgSURFLat
 select_profile_pkg generic generic
 assert_jq "$tmpdir/out-surf/user_configuration.json" '.hostname == "rgSURFLat"' "surf package install renamed the host"
+for machine in rgx1gen11 rglat5340 surf generic; do
+    if jq -e 'any(.custom_commands[]; contains("80-linux-rg.preset"))' "$tmpdir/out-${machine}/user_configuration.json" >/dev/null; then
+        fail "$machine must not gain the desktop seat preset"
+    fi
+done
 
 # The profile path is the first member, and the listing is longer than a
 # pipe buffer. An early match must still count as the selected profile.

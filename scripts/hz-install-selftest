@@ -231,6 +231,67 @@ done
 if jq -e 'any(.["custom_commands"][]; contains("nftables.conf"))' "$terra_config" >/dev/null; then
     fail "rgam5terra must not gain the default-profile firewall command"
 fi
+if jq -e 'any(.["custom_commands"][]; contains("80-linux-rg.preset"))' "$terra_config" >/dev/null; then
+    fail "rgam5terra without linux-rg must not install the seat preset"
+fi
+if jq -e 'any(.["custom_commands"][]; contains("80-linux-rg.preset"))' "$lat_config" >/dev/null; then
+    fail "rglat5340 must not gain the desktop seat preset"
+fi
+if jq -e 'any(.["custom_commands"][]; contains("80-linux-rg.preset"))' "$config" >/dev/null; then
+    fail "default profile must not gain the desktop seat preset"
+fi
+
+make_kernel_pkg() {
+    local dest=$1 profile_name=$2 root
+    root="$tmpdir/pkg-root"
+    rm -rf "$root"
+    mkdir -p "$root/usr/share/linux-rg/profiles"
+    printf '%s\n' "# ${profile_name}" >"$root/usr/share/linux-rg/profiles/${profile_name}.config"
+    tar -C "$root" -czf "$dest" usr
+}
+
+terra_rg_dir="$tmpdir/terra-rg-pkgs"
+mkdir -p "$terra_rg_dir"
+make_kernel_pkg "$terra_rg_dir/linux-rg-7.4-1-x86_64.pkg.tar.gz" rgam5terra
+printf 'headers\n' >"$terra_rg_dir/linux-rg-headers-7.4-1-x86_64.pkg.tar.gz"
+terra_rg_out="$tmpdir/terra-rg"
+"$installer" \
+    --dry-run \
+    --profile rgam5terra \
+    --linux-rg-dir "$terra_rg_dir" \
+    --target-disk /dev/testdisk \
+    --timezone America/Chicago \
+    --output-dir "$terra_rg_out" >/dev/null
+terra_rg_config="$terra_rg_out/user_configuration.json"
+jq empty "$terra_rg_config" >/dev/null || fail "rgam5terra linux-rg config is not valid JSON"
+assert_jq "$terra_rg_config" '.kernels == ["linux", "linux-lts", "linux-rg"]' "rgam5terra with a matching package must install linux-rg"
+assert_jq "$terra_rg_config" '.packages | index("linux-rg")' "rgam5terra linux-rg package missing"
+assert_jq "$terra_rg_config" '.packages | index("linux-rg-headers")' "rgam5terra linux-rg-headers package missing"
+assert_jq "$terra_rg_config" 'any(.["custom_commands"][]; contains("80-linux-rg.preset"))' "rgam5terra with linux-rg must install the seat preset"
+assert_jq "$terra_rg_config" 'any(.["custom_commands"][]; contains("disable asa-router.service"))' "rgam5terra preset must disable the ASA router"
+assert_jq "$terra_rg_config" 'any(.["custom_commands"][]; contains("disable asa-router-sleep.service"))' "rgam5terra preset must disable the ASA sleep unit"
+assert_jq "$terra_rg_config" 'any(.["custom_commands"][]; contains("80-linux-rg.preset") and contains("{ systemctl disable asa-router.service asa-router-sleep.service || true; }"))' "rgam5terra preset must disable the ASA units only after the preset is written"
+assert_trim "$terra_rg_config"
+if jq -e 'any(.["custom_commands"][]; contains("nftables.conf"))' "$terra_rg_config" >/dev/null; then
+    fail "rgam5terra must not gain the default-profile firewall command"
+fi
+
+lat_rg_dir="$tmpdir/lat-rg-pkgs"
+mkdir -p "$lat_rg_dir"
+make_kernel_pkg "$lat_rg_dir/linux-rg-7.4-1-x86_64.pkg.tar.gz" rglat5340
+printf 'headers\n' >"$lat_rg_dir/linux-rg-headers-7.4-1-x86_64.pkg.tar.gz"
+lat_rg_out="$tmpdir/lat-rg"
+"$installer" \
+    --dry-run \
+    --profile rglat5340 \
+    --linux-rg-dir "$lat_rg_dir" \
+    --target-disk /dev/testdisk \
+    --output-dir "$lat_rg_out" >/dev/null
+lat_rg_config="$lat_rg_out/user_configuration.json"
+assert_jq "$lat_rg_config" '.kernels == ["linux", "linux-lts", "linux-rg"]' "rglat5340 with a matching package must install linux-rg"
+if jq -e 'any(.["custom_commands"][]; contains("80-linux-rg.preset"))' "$lat_rg_config" >/dev/null; then
+    fail "rglat5340 with linux-rg must not gain the desktop seat preset"
+fi
 
 if "$installer" --dry-run --profile nope --target-disk /dev/testdisk --output-dir "$tmpdir/bad-profile" >/dev/null 2>&1; then
     fail "unsupported profile should fail"

@@ -463,11 +463,25 @@ render_config() {
 $(cat "$ruleset")
 END_RULESET
 nft --check --file \"\$tmp\" && install -m 0644 \"\$tmp\" /etc/nftables.conf && rm -f \"\$tmp\" && systemctl enable nftables.service"
+    # The linux-rg package installs asa-router.service for every profile
+    # and skips 80-linux-rg.preset on rgam5terra, in the same branch as
+    # the laptop low-power rule. Those units are WantedBy=multi-user.target,
+    # so a desktop that installs the package without the preset can start
+    # them. The package is selected only when use_linux_rg is set, and the
+    # other profiles already receive the preset from the package. Write it
+    # only in that branch, and only for rgam5terra. A stock-kernel install
+    # has no ASA units to hold off. The disable is grouped so it runs only
+    # after the write, and a failed disable does not hide a failed write.
+    seat_preset=$(cat <<'EOF'
+install -d -m 0755 /etc/systemd/system-preset && printf '%s\n' '# Seat preset. The ASA units stay installed and are not started.' 'disable asa-router.service' 'disable asa-router-sleep.service' > /etc/systemd/system-preset/80-linux-rg.preset && { systemctl disable asa-router.service asa-router-sleep.service || true; }
+EOF
+)
     jq -n \
         --arg disk "$target_disk" \
         --arg nft_enable "$nft_enable" \
         --arg luks_discard "$luks_discard" \
         --arg drop_hzlinuxrg "$drop_hzlinuxrg" \
+        --arg seat_preset "$seat_preset" \
         --arg hostname "$hostname" \
         --arg username "$username" \
         --arg timezone "$timezone" \
@@ -759,6 +773,11 @@ nft --check --file \"\$tmp\" && install -m 0644 \"\$tmp\" /etc/nftables.conf && 
             .kernels += ["linux-rg"]
             | .packages += ["linux-rg", "linux-rg-headers"]
             | .custom_commands += [$drop_hzlinuxrg]
+            | if $profile == "rgam5terra" then
+                .custom_commands += [$seat_preset]
+              else
+                .
+              end
           else
             .
           end
